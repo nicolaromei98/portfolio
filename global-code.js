@@ -123,6 +123,11 @@ function startLenis() {
   if (lenis) lenis.start();
 }
 
+// iOS Safari only applies :active (the touch press states in the embeds) once the document
+// has a touch listener
+document.addEventListener("touchstart", () => {}, { passive: true });
+document.documentElement.style.setProperty("-webkit-tap-highlight-color", "transparent");
+
 // -----------------------------------------
 // DITHER TRANSITION CONFIG
 // -----------------------------------------
@@ -420,9 +425,34 @@ function stampNavPos() {
   history.replaceState({ ...(history.state || {}), navPos }, "");
 }
 
+// Back lands where the visitor left that page: scrollY per history entry (navPos), this tab
+// only. Per entry, so the same page twice in history keeps both positions
+const SCROLL_MEMORY = "nr:scroll";
+let restoreY = 0;
+let restoreW = 0; // the window width restoreY was saved at
+
+function readScrollMemory() {
+  try {
+    return JSON.parse(sessionStorage.getItem(SCROLL_MEMORY) || "{}");
+  } catch (e) {
+    return {};
+  }
+}
+
 function trackNavDirection(data) {
   const p = data.event?.state?.navPos;
+  // The entry being left is navPos. Not data.current.url: it follows the address bar, which a
+  // Back pressed during a transition (queued, see the popstate replay) has already moved
+  const memory = readScrollMemory();
+  memory[navPos] = [Math.round(window.scrollY), window.innerWidth];
+  try {
+    sessionStorage.setItem(SCROLL_MEMORY, JSON.stringify(memory));
+  } catch (e) {}
+
   navIsBack = typeof p === "number" && p < navPos;
+  const saved = navIsBack ? memory[p] : null;
+  restoreY = Array.isArray(saved) ? saved[0] || 0 : 0;
+  restoreW = Array.isArray(saved) ? saved[1] || 0 : 0;
   navPos = typeof p === "number" ? p : navPos + 1;
 }
 
@@ -437,7 +467,7 @@ barba.hooks.beforeEnter(data => {
   // at least one screen tall
   gsap.set(data.next.container, {
     position: "fixed",
-    top: 0,
+    top: -restoreY, // back: the sweep uncovers the part of the page the visitor left
     left: 0,
     right: 0,
     minHeight: "100vh",
@@ -465,6 +495,14 @@ barba.hooks.beforeEnter(data => {
   lockScrollFor(data.next.container);
 
   runRegistry(initBeforeEnterFunctions, data.next.container);
+
+  // Rotated or resized since the page was left: its old position may now be past its end.
+  // Clamped here, once the page is built (it reflows to the new width)
+  if (restoreY && restoreW !== window.innerWidth) {
+    restoreY = Math.min(restoreY, Math.max(0, data.next.container.offsetHeight - window
+      .innerHeight));
+    gsap.set(data.next.container, { top: -restoreY });
+  }
 });
 
 barba.hooks.afterLeave(data => {
@@ -565,12 +603,14 @@ function initLenis() {
 }
 
 function resetPage(container) {
-  window.scrollTo(0, 0);
+  const y = restoreY;
+  restoreY = 0;
   gsap.set(container, { clearProps: "position,top,left,right,minHeight,zIndex" });
+  window.scrollTo(0, y);
 
   if (hasLenis && lenis) {
-    lenis.scrollTo(0, { immediate: true, force: true });
-    lenis.resize();
+    lenis.resize(); // first: its limit must already be the new page's for y
+    lenis.scrollTo(y, { immediate: true, force: true });
     startLenis();
   }
 }
@@ -1788,16 +1828,23 @@ function initHeadingScrollReveal() {
 function wrapBlinkChars(el) {
   if (el.dataset.wrapped) return;
 
-  const raw = el.innerHTML.replace(/<br\s*\/?>/gi, "\n");
-  el.innerHTML = raw.split("").map(ch => {
-    if (ch === "\n") return "<br>";
-
-    const isOff = Math.random() < 0.25;
-    const opacity = isOff ? 0 : gsap.utils.random(0.2, 1);
-    const safeChar = ch === " " ? "&nbsp;" : ch;
-
-    return `<span class="blink-char" style="display:inline-block; will-change:opacity,filter; opacity:${opacity}; filter:brightness(.7)">${safeChar}</span>`;
-  }).join("");
+  // One span per character, grouped by word: a line can only break at a space
+  const tmp = document.createElement("div");
+  const lines = el.innerHTML.split(/<br\s*\/?>/i).map((html) => {
+    tmp.innerHTML = html;
+    return tmp.textContent;
+  });
+  const esc = (ch) => ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch;
+  el.innerHTML = lines.map((text) => text.split(/(\s+)/).map((word) => {
+    if (!word) return "";
+    if (/^\s+$/.test(word)) return " ";
+    const chars = [...word].map((ch) => {
+      const isOff = Math.random() < 0.25;
+      const opacity = isOff ? 0 : gsap.utils.random(0.2, 1);
+      return `<span class="blink-char" style="display:inline-block; will-change:opacity,filter; opacity:${opacity}; filter:brightness(.7)">${esc(ch)}</span>`;
+    }).join("");
+    return `<span class="blink-word" style="display:inline-block; white-space:nowrap">${chars}</span>`;
+  }).join("")).join("<br>");
   el.dataset.wrapped = "1";
 }
 
@@ -3447,8 +3494,15 @@ function initWorksPreview() {
   const fields = [...page.querySelectorAll("[data-works-info-field]")]
     .map((el) => ({ el, key: el.getAttribute("data-works-info-field") }));
   if (fields.length) {
-    const reserve = () => fields.forEach(({ el, key }) =>
-      reserveCaptionHeight(el, entries.map((entry) => entry.info[key] || "—")));
+    const reserve = () => {
+      fields.forEach(({ el, key }) =>
+        reserveCaptionHeight(el, entries.map((entry) => entry.info[key] || "—")));
+      // Below desktop the card is a short list: every row as tall as the tallest one, so the
+      // labels keep one rhythm
+      if (window.matchMedia("(min-width: 992px)").matches) return;
+      const tallest = Math.max(...fields.map(({ el }) => parseFloat(el.style.minHeight) || 0));
+      if (tallest > 0) fields.forEach(({ el }) => (el.style.minHeight = `${tallest}px`));
+    };
     whenFontsReady(reserve);
     window.addEventListener("resize", debounceOnWidthChange(reserve, 150), { signal });
   }
@@ -3590,6 +3644,31 @@ function initWorksPreview() {
     });
   });
   win?.addEventListener("click", () => remember(win.getAttribute("href"), false), { signal });
+
+  // Touch: a finger on the window holds the cycle, and a tap in the first half of a change
+  // opens the cover that is still on screen, not the one dithering in
+  if (win && !canHover) {
+    let down = false;
+    const hrefOf = (entry) => entry?.folder.getAttribute("href");
+    const lift = () => {
+      if (!down || signal.aborted) return;
+      down = false;
+      const href = hrefOf(entries[wanted]);
+      if (href) win.setAttribute("href", href);
+      release();
+    };
+    win.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "touch" || down) return;
+      down = true;
+      held++;
+      if (slider.isRunning && slider.uniforms.progress.value < 0.5) {
+        const shown = hrefOf(entries[slider.sources[slider.current]]);
+        if (shown) win.setAttribute("href", shown);
+      }
+    }, { signal });
+    win.addEventListener("pointercancel", lift, { signal });
+    win.addEventListener("pointerup", () => setTimeout(lift, 400), { signal });
+  }
 
   // Back from a project opened from the keyboard: its folder takes the focus again
   if (back >= 0 && last?.keyboard) {
@@ -5032,6 +5111,17 @@ function initHomeMethod() {
   let split = null;
 
   gsap.set(parts, { autoAlpha: 0 });
+  // No "#my-method" in the address: Webflow's anchor handler would add a history entry, so
+  // Back would only strip the hash
+  openers.forEach((el) => el.setAttribute("href", "#"));
+  // Opened by a tap, the box takes the focus (no ring around Close)
+  box?.setAttribute("tabindex", "-1");
+  if (box) box.style.outline = "none";
+  const touch = !window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  const hint = root.querySelector(".hd__method-hint");
+  if (touch && hint && /click/i.test(hint.textContent)) hint.textContent = "Or tap anywhere";
+  // While open the page behind stays put (a swipe on the veil would scroll it)
+  const lockPage = (on) => { document.documentElement.style.overflow = on ? "hidden" : ""; };
 
   // The lines exist only while they rise: once in, the paragraphs are whole again (a resize
   // can't strand stale lines, and the text selects as usual)
@@ -5048,9 +5138,10 @@ function initHomeMethod() {
     root.setAttribute("aria-hidden", String(!open));
     openers.forEach((el) => el.setAttribute("aria-expanded", String(open)));
     rest.forEach((el) => { el.inert = open; });
+    if (touch) lockPage(open);
   };
 
-  const open = (from) => {
+  const open = (from, viaKeyboard = true) => {
     if (isOpen) return;
     opener = from || null;
     tl?.kill();
@@ -5094,10 +5185,12 @@ function initHomeMethod() {
           stagger: C.lines.stagger,
         }, C.lines.at);
     }
-    requestAnimationFrame(() => closeBtn?.focus({ preventScroll: true }));
+    // A tap focuses the window itself: WebKit would ring Close. Keyboard and mouse: Close
+    const focusTo = viaKeyboard || !touch ? closeBtn : box || closeBtn;
+    requestAnimationFrame(() => focusTo?.focus({ preventScroll: true }));
   };
 
-  const close = () => {
+  const close = (viaKeyboard = true) => {
     if (!isOpen) return;
     tl?.kill();
     const done = () => {
@@ -5108,6 +5201,7 @@ function initHomeMethod() {
     };
     // The page comes back first, so focus can return to the folder
     rest.forEach((el) => { el.inert = false; });
+    lockPage(false);
     isOpen = false;
     root.setAttribute("aria-hidden", "true");
     openers.forEach((el) => el.setAttribute("aria-expanded", "false"));
@@ -5121,14 +5215,16 @@ function initHomeMethod() {
         .to(veil, { autoAlpha: 0, duration: C.close.veilDuration, ease: C.close.ease },
           C.close.veilAt);
     }
-    opener?.focus({ preventScroll: true });
+    // Keyboard or mouse: focus back on the folder. A tap: nowhere (WebKit would ring it)
+    if (viaKeyboard || !touch) opener?.focus({ preventScroll: true });
+    else if (root.contains(document.activeElement)) document.activeElement.blur();
   };
 
   openers.forEach((el) => {
     el.setAttribute("aria-expanded", "false");
     el.addEventListener("click", (e) => {
       e.preventDefault();
-      open(el);
+      open(el, e.detail === 0); // detail 0: Enter on the keyboard
     }, { signal });
     el.addEventListener("keydown", (e) => {
       if (e.key !== " ") return;
@@ -5136,12 +5232,14 @@ function initHomeMethod() {
       open(el);
     }, { signal });
   });
+  // Android back gesture / iOS edge swipe while it is open: close it
+  window.addEventListener("popstate", () => close(false), { signal });
 
   // Any click on the overlay closes it, except on the text (so it can be selected)
   root.addEventListener("click", (e) => {
     if (e.target.closest(".hd__method-text")) return;
     e.preventDefault();
-    close();
+    close(e.detail === 0); // detail 0: Enter on Close
   }, { signal });
   closeBtn?.addEventListener("keydown", (e) => {
     if (e.key !== " ") return;
@@ -5159,6 +5257,7 @@ function initHomeMethod() {
     tl?.kill();
     unsplit();
     rest.forEach((el) => { el.inert = false; });
+    lockPage(false);
     gsap.set([...parts, box, ...paras].filter(Boolean), { clearProps: "all" });
     root.classList.remove("is-open");
     root.setAttribute("aria-hidden", "true");
@@ -5778,7 +5877,7 @@ const PP = {
   thumbCell: 2, // CSS px per dither cell of a thumbnail
   thumbTurn: 900, // ms, a thumbnail's dither turning into the image
   wheel: 900, // px of wheel past the end to fill the meter
-  touch: 0.35, // share of the screen height of swipe past the end to fill it
+  touch: 0.5, // share of the screen height of swipe past the end to fill it
   drain: 1.1, // meter per second once the input stops
   idle: 160, // ms without input before the meter drains
   pitch: 7, // px, one block of the meter (5) and its gap (2)
@@ -6501,9 +6600,9 @@ function initProjectPage() {
   marks.innerHTML = '<i class="pm__crop pm__crop--tl"></i><i class="pm__crop pm__crop--tr"></i>' +
     '<i class="pm__crop pm__crop--bl"></i><i class="pm__crop pm__crop--br"></i>' +
     '<i class="pm__reg"><i class="pm__reg-twin"></i></i><i class="pm__punch"></i>' +
-    '<span class="pm__slug pm__slug--plate">NR &middot; sheet 02/02 &middot; work ' +
+    '<span class="pm__slug pm__slug--plate">NR &middot; <span class="pm__sheet">sheet 02/02 &middot; </span>work ' +
     '<span data-pm-index>&mdash;</span>/<span data-pm-total>&mdash;</span> &middot; ' +
-    '<span data-pm-name></span> &middot; proof <span class="pm__date" data-pm-date></span></span>' +
+    '<span data-pm-name></span><span class="pm__proof"> &middot; proof <span class="pm__date" data-pm-date></span></span></span>' +
     '<span class="pm__tone"><i></i><i></i><i></i><i></i><i></i></span>';
   put(marks.querySelector("[data-pm-name]"), project.name || "project");
   put(marks.querySelector("[data-pm-date]"),
@@ -6584,8 +6683,11 @@ function initProjectPage() {
   let current = -1;
   const count = $("[data-pp-count]");
   let thumbs = null;
+  let laidDesk = null; // the breakpoint the layout was last built for
   const onScroll = () => {
-    if (!total) return;
+    // Mid-switch (a tablet rotating across 992px) the scroll that clamps the old layout fires
+    // before the media query reports: skip it, so the figure being read is kept
+    if (!total || (document.documentElement.clientWidth >= 992) !== laidDesk) return;
     const view = desktop.matches ? scroller.getBoundingClientRect() : { top: 0, height: window
         .innerHeight };
     const line = view.top + view.height * 0.4;
@@ -6756,7 +6858,7 @@ function initProjectPage() {
     };
 
     const push = (amount) => {
-      if (done || !next) return;
+      if (done || !next || window.barba?.transitions?.isRunning) return;
       p = Math.min(1, Math.max(0, p + amount));
       last = performance.now();
       if (p >= 1) {
@@ -6779,8 +6881,12 @@ function initProjectPage() {
     }, { passive: true, signal });
 
     let touchY = null;
-    window.addEventListener("touchstart", (e) => { touchY = e.touches[0]
-      .clientY; }, { passive: true, signal });
+    // Only a gesture that starts at the end (or while the meter is filling) pushes: the swipe
+    // that only brings the reader to the end doesn't count
+    window.addEventListener("touchstart", (e) => {
+      touchY = !window.barba?.transitions?.isRunning && (atEnd() || p > 0) ? e.touches[0]
+        .clientY : null;
+    }, { passive: true, signal });
     window.addEventListener("touchmove", (e) => {
       if (touchY == null) return;
       const y = e.touches[0].clientY;
@@ -6830,6 +6936,8 @@ function initProjectPage() {
 
   function layout() {
     const desk = desktop.matches;
+    const keep = current; // the figure being read before the switch
+    laidDesk = desk;
     place();
     if (desk) card.style.setProperty("--frame-h", `${scroller.clientHeight}px`);
     if (desk && !inner && hasLenis) {
@@ -6844,6 +6952,21 @@ function initProjectPage() {
     reveal.setRoot(desk ? scroller : null);
     current = -1;
     onScroll();
+    // Back to that figure in the new layout
+    if (keep > 0) requestAnimationFrame(() => {
+      const fig = figures[keep]?.fig;
+      if (!fig || signal.aborted) return;
+      if (inner) {
+        const start = parseFloat(getComputedStyle(card).getPropertyValue("--start")) || 20;
+        inner.scrollTo(fig, { offset: -start, immediate: true });
+      } else {
+        const y = fig.getBoundingClientRect().top + window.scrollY - 24;
+        if (hasLenis && lenis) {
+          lenis.resize(); // its limit is still the one-screen desktop page
+          lenis.scrollTo(y, { immediate: true, force: true });
+        } else window.scrollTo(0, y);
+      }
+    });
   }
   const sizer = new ResizeObserver(() => {
     if (desktop.matches) card.style.setProperty("--frame-h", `${scroller.clientHeight}px`);
@@ -7154,17 +7277,19 @@ function initAiExplorationSlider() {
   }, { passive: false, signal });
 
   window.addEventListener("touchmove", (e) => {
+    if (!slider.contains(e.target)) return;
+    // Pinch, or panning a zoomed-in page: the browser's own gesture, and no slide change
+    if (e.touches.length > 1 || (window.visualViewport?.scale ?? 1) > 1.01) {
+      isTouchActive = false;
+      return;
+    }
+    // Own the whole gesture from its first move: no native scroll, bounce or pull-to-refresh
+    if (e.cancelable) e.preventDefault();
     if (!isTouchActive || isAnimating || !scrollAllowed) return;
-    if (slider.contains(e.target)) {
-      const touchCurrentY = e.touches[0].clientY;
-      const difference = touchStartY - touchCurrentY;
-
-      if (Math.abs(difference) > 50) {
-        e.preventDefault();
-        isTouchActive = false;
-        const direction = difference > 0 ? "down" : "up";
-        handleScroll(direction);
-      }
+    const difference = touchStartY - e.touches[0].clientY;
+    if (Math.abs(difference) > 50) {
+      isTouchActive = false;
+      handleScroll(difference > 0 ? "down" : "up");
     }
   }, { passive: false, signal });
 
@@ -7225,17 +7350,18 @@ function initCopyPromptClipboard() {
   };
 
   buttons.forEach((button) => {
+    button.setAttribute("aria-label", "Copy the prompt");
     button.addEventListener("click", handleInteraction);
     button.addEventListener("keydown", handleInteraction);
 
     button.addEventListener("mouseleave", () => {
       button.removeAttribute("data-copy-button");
       button.blur();
-      button.setAttribute("aria-label", "Copy to clipboard");
+      button.setAttribute("aria-label", "Copy the prompt");
     });
     button.addEventListener("blur", () => {
       button.removeAttribute("data-copy-button");
-      button.setAttribute("aria-label", "Copy to clipboard");
+      button.setAttribute("aria-label", "Copy the prompt");
     });
   });
 }
@@ -7643,6 +7769,14 @@ const LAB_CSS = `
 .lab-copy-fade{transition:opacity .35s ease,translate .35s ease}
 .lab-copy-fade.lab-is-out{opacity:0;translate:0 6px}
 @media (prefers-reduced-motion:reduce){.lab-copy-fade,.lab-tech,.lab-fly{transition:none}}
+.lab-scene.is-phone .lab-tech.is-on{pointer-events:auto}
+@media (pointer:coarse){.lab-tech.is-on{pointer-events:auto}}
+@media (max-width:359px){.lab-nav.is-bar .lab-nav__btn{min-width:0;padding:0 12px}}
+@media (pointer:coarse){[data-lab] .lab__live{position:relative}[data-lab] .lab__live::after{content:"";position:absolute;inset:-17px -6px}
+.lab-scene:not(.is-phone) .lab-nav__btn{position:relative}.lab-scene:not(.is-phone) .lab-nav__btn::after{content:"";position:absolute;inset:-8px}}
+.lab-hint{transition:opacity .4s}.lab-hint.is-done{opacity:0}
+@media ${LAB.phoneQuery}{[data-lab]:not(:has(> .lab-nav.is-bar)) > [data-lab-stage]{margin-bottom:52px}}
+@media (max-width:767px) and (max-height:500px),(min-width:768px) and (max-height:500px) and (pointer:coarse){[data-lab]:not(:has(> .lab-nav.is-bar)) > [data-lab-stage]{margin-bottom:44px}}
 `;
 
 function labInjectCss() {
@@ -8033,7 +8167,7 @@ function createLab(THREE, opts) {
   const outer = new AbortController();
   let core = null;
   let dead = false;
-  let index = 0;
+  let index = opts.index || 0;
   let resolveReady;
   const ready = new Promise((resolve) => { resolveReady = resolve; });
 
@@ -8043,7 +8177,7 @@ function createLab(THREE, opts) {
       phone: mq.matches,
       index,
       intro,
-      onIndex: (i) => { index = i; },
+      onIndex: (i) => { index = i; opts.onIndex?.(i); },
       onReady: () => resolveReady(),
       // The WebGL context came back (or never will): the CPU copies of the textures were freed
       // on upload, so the scene is rebuilt on a fresh context, out of the context's own event
@@ -8237,6 +8371,21 @@ function labCore(THREE, o) {
   // section clips instead of hiding its overflow): the hint and the tech window move up by the
   // stage height it covers
   let underRaf = 0;
+  // Phone: share of the stage the sticky bar covers on the first screen (page at the top)
+  let barCover = 0,
+    coverW = 0, // the stage width barCover was measured at
+    refit = null;
+  const barCoverNow = () => {
+    if (!PHONE || navEl.hidden) return 0;
+    const h = stage.clientHeight || 1;
+    // The stage top in the page, also while Barba holds the new container fixed (top:
+    // -restoreY) over the old page, whose scroll window.scrollY still is
+    const box = stage.closest('[data-barba="container"]');
+    const top = stage.getBoundingClientRect().top - (box ? box.getBoundingClientRect().top :
+      -window.scrollY);
+    const under0 = top + h - (window.innerHeight - navEl.offsetHeight);
+    return Math.min(0.35, Math.max(0, under0) / h);
+  };
   const measureUnder = () => {
     underRaf = 0;
     if (!alive || !PHONE) return;
@@ -8244,6 +8393,8 @@ function labCore(THREE, o) {
       Math.max(0, Math.round(stage.getBoundingClientRect().bottom - navEl.getBoundingClientRect()
         .top));
     sceneEl.style.setProperty("--lab-under", `${off}px`);
+    // The page above the stage settled (fonts, the intro): frame the cluster again
+    if (refit && window.scrollY < 1 && Math.abs(barCoverNow() - barCover) > 0.02) refit();
   };
   const queueUnder = () => {
     if (PHONE && !underRaf) underRaf = requestAnimationFrame(measureUnder);
@@ -9771,9 +9922,14 @@ function labCore(THREE, o) {
     // project name. 0 on landscape stages (aspect >= 1.45), 1 on square or taller ones
     PT = PHONE ? 0 : smooth(1.45, 1.0, camera.aspect);
     const share = (PHONE ? 0.8 : mid ? 0.4 : 0.42) + PT * (0.52 - (mid ? 0.4 : 0.42));
-    S = Math.min((vw * share) / LB.w, (vh * (PHONE ? 0.76 : 0.78 - 0.18 * PT)) / LB.h);
+    // Phone: the cluster fits the stage the bar leaves free on the first screen (kept while
+    // the page is scrolled, so iOS toolbars don't rescale it)
+    // (measured again when the stage width changes: a rotation)
+    const u = window.scrollY < 1 || !barCover || coverW !== view.w ? ((coverW = view.w), (
+      barCover = barCoverNow())) : barCover;
+    S = Math.min((vw * share) / LB.w, (vh * (PHONE ? 0.76 * (1 - u) : 0.78 - 0.18 * PT)) / LB.h);
     const shiftX = (mid ? 0.08 : 0.03) + PT * (0.18 - (mid ? 0.08 : 0.03));
-    SHIFT.set(PHONE ? 0 : vw * shiftX, PHONE ? vh * 0.02 : -vh * 0.01, 0);
+    SHIFT.set(PHONE ? 0 : vw * shiftX, PHONE ? vh * (0.02 + u / 2) : -vh * 0.01, 0);
     for (const inst of insts.values())
       if (inst.ready) placeInst(inst);
     if (flight) restPose(K, flight.p1, flight.t1);
@@ -9799,7 +9955,7 @@ function labCore(THREE, o) {
     copyTimer = later(apply, 280);
   }
   // The short hint on narrower desktop stages: the long one runs under the palette window
-  const hint = () => PHONE && COARSE ? (N < 2 ? "Tap a window for details" :
+  const hint = () => COARSE ? (N < 2 ? "Tap a window for details" :
       "Swipe to fly — tap a window for details") :
     N < 2 ? (COARSE || PHONE ? "Drag to turn" : "Move to look — drag to turn") :
     COARSE ? "Drag to turn — tap a far window to fly" :
@@ -9807,9 +9963,13 @@ function labCore(THREE, o) {
     view.w < 1180 ? "Drag to turn — click a far window to fly" :
     "Move to look — drag to turn — click a far window to fly";
   let hintFly = 0;
+  let hintDone = false; // touch: the visitor has used the gestures, the hint can go
 
   function setHint(fly) {
     hintFly = fly;
+    const done = hintDone && !fly;
+    hintEl.classList.toggle("is-done", done);
+    if (done) return; // fades out on the words it shows
     hintEl.classList.toggle("is-fly", !!fly);
     hintTxt.textContent = fly ? `Flying to ${pad2(fly)} — ${items[fly - 1].name}` : hint();
   }
@@ -10036,6 +10196,7 @@ function labCore(THREE, o) {
     hotInst = null;
     hotRow = -1;
     sceneEl.classList.remove("is-over");
+    hintDone = hintDone || COARSE;
     setHint(index + 1);
     updateNav();
     // Reduced motion: a short, straight move instead of the long arc
@@ -10103,7 +10264,7 @@ function labCore(THREE, o) {
     needPick = false;
   let settleYaw = false; // phone: the view eases back after a drag that didn't fly
   // Phone, touch or pen: a sideways drag leans the view with the finger and flies on release
-  const swipes = (e) => PHONE && e.pointerType !== "mouse";
+  const swipes = (e) => (PHONE || COARSE) && e.pointerType !== "mouse";
   const mouse = { x: 0, y: 0, in: false };
   const ray = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
@@ -10139,7 +10300,7 @@ function labCore(THREE, o) {
     if (!e.target.closest(".lab-nav")) e.preventDefault();
   }, { signal });
   sceneEl.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".lab-nav")) return;
+    if (e.target.closest(".lab-nav, .lab-tech")) return;
     drag = {
       id: e.pointerId,
       x: e.clientX,
@@ -10227,11 +10388,17 @@ function labCore(THREE, o) {
       pinned = i === pinned ? -1 : i;
       hovered = pinned;
       if (pinned >= 0 && cur) fillTech(cur.panels[pinned]);
+      if (pinned >= 0 && !hintDone) {
+        hintDone = true;
+        setHint(hintFly);
+      }
     } else {
       pinned = i >= 0 && i !== pinned ? i : -1;
     }
   };
   sceneEl.addEventListener("pointerup", endDrag, { signal });
+  // Phone: the open window takes taps (they would reach the plates behind it) and closes
+  tech.addEventListener("click", () => { if (PHONE || COARSE) pinned = hovered = -1; }, { signal });
   sceneEl.addEventListener("pointercancel", (e) => {
     if (drag && e.pointerId === drag.id) {
       drag = null;
@@ -10539,6 +10706,7 @@ function labCore(THREE, o) {
   setHint(0);
   updateNav();
   started = true;
+  refit = fit;
   measureCopy();
   applyCamera();
   showLoading(`Loading the lab ${pad2(index + 1)} / ${pad2(N)}`);
@@ -10678,7 +10846,14 @@ function initLab() {
     debugLog("✗ lab: no experiment with an image", true);
     return;
   }
-  labWriteCopy(root, items[0], 0, items.length);
+  // Back to the lab: the experiment the visitor was on (forward visits start at 01)
+  let i0 = 0;
+  try {
+    if (navIsBack) i0 = Math.min(Math.max(0, parseInt(sessionStorage.getItem("lab:i"), 10) ||
+      0), items.length - 1);
+    else sessionStorage.setItem("lab:i", "0");
+  } catch (e) {}
+  labWriteCopy(root, items[i0], i0, items.length);
 
   let lab = null;
   let dead = false;
@@ -10694,6 +10869,12 @@ function initLab() {
         root,
         stage,
         items,
+        index: i0,
+        onIndex: (i) => {
+          try {
+            sessionStorage.setItem("lab:i", String(i));
+          } catch (e) {}
+        },
         reduced: () => reducedMotion,
         reveal,
         fontsReady,

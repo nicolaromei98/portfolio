@@ -216,7 +216,12 @@ function initBeforeEnterFunctions(next) {
   if (has('[data-works-head]')) run(initWorksHead); // before the preview measures its box
   if (has('[data-works-folder]')) run(initWorksGrid); // the "new project" cell joins the grid
   if (has('[data-works-preview]')) run(initWorksPreview);
-  if (has('[data-home-hero]')) run(initHomeDither);
+  // The ink trail and the dithered highlights belong to the old statement (h1[data-home-line]).
+  // Off since the home v2 statement (2026-12-04): the code is kept. To bring it back, give the
+  // new title the lens DOM again (see HOME: DITHER STATEMENT) and gate it on [data-home-hero]
+  if (has('[data-home-line]')) run(initHomeDither);
+  if (has('[data-home-title]')) run(initHomeTitle); // v2 statement: its show-through copy
+  if (has('[data-home-title], [data-pp-name], [data-nf]')) run(holdDisplayFont);
   if (has('[data-lab]')) run(initLab); // /lab: WebGL, the sheet waits for its first cluster
   if (has('.pm[data-decor]')) run(initPrintMarks); // after the works preview: it sets data-active
   if (has('[data-plate]')) run(initHomePlates); // after the marks: they size the statement
@@ -236,6 +241,7 @@ function initAfterEnterFunctions(next) {
   if (has('.ai__slider')) run(initAiExplorationSlider);
   if (has('.copy-email-button')) run(initCopyPromptClipboard);
   if (has('[data-home-header]')) run(initHomeHeader);
+  if (has('[data-home-method]')) run(initHomeMethod);
 }
 
 // Every registered animation runs on its own: if one throws, the others still start
@@ -4495,6 +4501,8 @@ function initWorksPreview() {
 // -----------------------------------------
 // HOME: DITHER STATEMENT ([data-home-hero])
 // -----------------------------------------
+// DISABLED since the home v2 statement (2026-12-04), kept on purpose so it can come back:
+// the registry only runs it on the old DOM (h1[data-home-line]). Everything below is as it was.
 // The statement's black highlights are screens: on hover / keyboard focus the black melts
 // into a dithered video or image of the work ([data-home-hl] with data-video or data-src).
 // The portrait chip ([data-home-chip]) is always dithered. Elsewhere on the hero the cursor
@@ -5815,6 +5823,196 @@ function initHomeHeader() {
 }
 
 // -----------------------------------------
+// HOME: STATEMENT v2 ([data-home-title]) AND DISPLAY FONT
+// -----------------------------------------
+// The home statement is a 7-line title in Ease Geometric B (Webflow font "Easegeometricb",
+// 700 only). Behind it, mirrored and very faint, its copy printed on the back of the sheet
+// shows through the paper (.hd__ghost, built here so the Designer holds the text once).
+// Big titles in that face (home, project page, 404) hold the hard-load intro until the face
+// is in, so they never compose in the fallback first.
+
+const DISPLAY_FONT = "700 1em Easegeometricb";
+
+function holdDisplayFont() {
+  if (!document.fonts?.load) return;
+  // Only where the page's CSS gives a big title the face: a site published before the switch
+  // keeps its old titles, and then nothing is fetched and the intro doesn't wait
+  const titles = nextPage.querySelectorAll("[data-home-title], .pp__h1, .pp__next-name, .nf__stmt");
+  if (![...titles].some((el) => /Easegeometricb/i.test(getComputedStyle(el).fontFamily))) return;
+  holdIntro(document.fonts.load(DISPLAY_FONT));
+}
+
+function initHomeTitle() {
+  const title = nextPage.querySelector("[data-home-title]");
+  const hero = title.closest("[data-home-hero]") || title.parentElement;
+  if (hero.querySelector(":scope > .hd__ghost")) return;
+
+  // Same rows, no heading semantics, never read out, never picked up by the intro on its own
+  const ghost = document.createElement("div");
+  ghost.className = "hd__ghost";
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.setAttribute("data-intro-skip", "");
+  const copy = document.createElement("div");
+  copy.className = "hd__title";
+  copy.innerHTML = title.innerHTML;
+  ghost.append(copy);
+  hero.prepend(ghost);
+
+  onPageLeave(() => ghost.remove());
+}
+
+// -----------------------------------------
+// HOME: MY METHOD WINDOW ([data-home-method])
+// -----------------------------------------
+// The "My method" folder ([data-home-method-open]) opens a window over the blurred page:
+// the veil fades in, the window unrolls downwards, the text settles line by line. Soft eases
+// only. Close, Escape or a click anywhere but the text closes it.
+// Designer DOM, after section.hd inside the container:
+//   .hd__method[data-home-method][role=dialog][aria-modal][aria-labelledby]
+//     .hd__method-veil · .hd__method-box > .hd__method-actions (Close
+//     [data-home-method-close] · arrow · hint) + .pf__win.hd__method-win > .hd__method-text p
+// Hidden by its CSS (visibility), so the intro leaves it alone. The rest of the page is inert
+// while it is open; focus goes to Close and back to the folder.
+
+const HOME_METHOD = {
+  veil: { duration: 0.8, ease: "power2.out" },
+  win: { at: 0.12, y: 28, duration: 1.1, ease: "power3.out" },
+  actions: { at: 0.22, y: 12, duration: 0.8, ease: "power3.out" },
+  text: { at: 0.38, y: 14, duration: 0.9, ease: "power2.out", stagger: 0.08 },
+  close: { y: 10, duration: 0.5, veilAt: 0.08, veilDuration: 0.6, ease: "power2.inOut" },
+};
+
+function initHomeMethod() {
+  const root = nextPage.querySelector("[data-home-method]");
+  const openers = [...nextPage.querySelectorAll("[data-home-method-open]")];
+  if (!openers.length) return;
+  const C = HOME_METHOD;
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  const veil = root.querySelector(".hd__method-veil");
+  const actions = root.querySelector(".hd__method-actions");
+  const win = root.querySelector(".hd__method-win");
+  const paras = [...root.querySelectorAll(".hd__method-text p")];
+  const closeBtn = root.querySelector(".hd__method-btn[data-home-method-close]");
+  // Everything else on the page: out of reach while the window is open
+  const rest = [...root.parentElement.children].filter((el) => el !== root);
+  const parts = [veil, actions, win].filter(Boolean);
+  let isOpen = false;
+  let opener = null;
+  let tl = null;
+
+  gsap.set(parts, { autoAlpha: 0 });
+
+  const setOpen = (open) => {
+    isOpen = open;
+    root.classList.toggle("is-open", open);
+    root.setAttribute("aria-hidden", String(!open));
+    openers.forEach((el) => el.setAttribute("aria-expanded", String(open)));
+    rest.forEach((el) => { el.inert = open; });
+  };
+
+  const open = (from) => {
+    if (isOpen) return;
+    opener = from || null;
+    tl?.kill();
+    setOpen(true);
+    if (reducedMotion) {
+      gsap.set(parts, { autoAlpha: 1, y: 0, clipPath: "none" });
+      gsap.set(paras, { autoAlpha: 1, y: 0 });
+    } else {
+      tl = gsap.timeline()
+        .fromTo(veil, { autoAlpha: 0 }, { autoAlpha: 1, ...C.veil }, 0)
+        .fromTo(win, { autoAlpha: 1, y: C.win.y, clipPath: "inset(0% 0% 100% 0%)" }, {
+          y: 0,
+          clipPath: "inset(0% 0% 0% 0%)",
+          duration: C.win.duration,
+          ease: C.win.ease,
+        }, C.win.at)
+        // Visible from the start (only transparent): Close takes the focus at once
+        .fromTo(actions, { opacity: 0, visibility: "inherit", y: C.actions.y }, {
+          opacity: 1,
+          y: 0,
+          duration: C.actions.duration,
+          ease: C.actions.ease,
+        }, C.actions.at)
+        .fromTo(paras, { autoAlpha: 0, y: C.text.y }, {
+          autoAlpha: 1,
+          y: 0,
+          duration: C.text.duration,
+          ease: C.text.ease,
+          stagger: C.text.stagger,
+        }, C.text.at);
+    }
+    requestAnimationFrame(() => closeBtn?.focus({ preventScroll: true }));
+  };
+
+  const close = () => {
+    if (!isOpen) return;
+    tl?.kill();
+    const done = () => {
+      root.classList.remove("is-open");
+      gsap.set([win, actions, ...paras], { clearProps: "transform,clipPath" });
+    };
+    // The page comes back first, so focus can return to the folder
+    rest.forEach((el) => { el.inert = false; });
+    isOpen = false;
+    root.setAttribute("aria-hidden", "true");
+    openers.forEach((el) => el.setAttribute("aria-expanded", "false"));
+    if (reducedMotion) {
+      gsap.set(parts, { autoAlpha: 0 });
+      done();
+    } else {
+      tl = gsap.timeline({ onComplete: done })
+        .to([actions, win], { autoAlpha: 0, y: C.close.y, duration: C.close.duration,
+          ease: C.close.ease }, 0)
+        .to(veil, { autoAlpha: 0, duration: C.close.veilDuration, ease: C.close.ease },
+          C.close.veilAt);
+    }
+    opener?.focus({ preventScroll: true });
+  };
+
+  openers.forEach((el) => {
+    el.setAttribute("aria-expanded", "false");
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      open(el);
+    }, { signal });
+    el.addEventListener("keydown", (e) => {
+      if (e.key !== " ") return;
+      e.preventDefault();
+      open(el);
+    }, { signal });
+  });
+
+  // Any click on the overlay closes it, except on the text (so it can be selected)
+  root.addEventListener("click", (e) => {
+    if (e.target.closest(".hd__method-text")) return;
+    e.preventDefault();
+    close();
+  }, { signal });
+  closeBtn?.addEventListener("keydown", (e) => {
+    if (e.key !== " ") return;
+    e.preventDefault();
+    close();
+  }, { signal });
+  window.addEventListener("keydown", (e) => {
+    if (!isOpen || e.key !== "Escape" || e.defaultPrevented) return;
+    e.preventDefault();
+    close();
+  }, { signal });
+
+  onPageLeave(() => {
+    controller.abort();
+    tl?.kill();
+    rest.forEach((el) => { el.inert = false; });
+    gsap.set([...parts, ...paras], { clearProps: "all" });
+    root.classList.remove("is-open");
+    root.setAttribute("aria-hidden", "true");
+  });
+}
+
+// -----------------------------------------
 // PRINT MARKS (.pm[data-decor])
 // -----------------------------------------
 // The home hero, the works panel and the profile card are three proof sheets: crop marks,
@@ -5898,6 +6096,23 @@ function initPrintMarks() {
     const line = hero.querySelector(".hd__line");
     // The statement on the grid ([data-home-grid]): its rows step on the columns
     const grid = !!line?.matches("[data-home-grid]");
+    // v2 statement: the ticket stands at the foot of the sheet, between the title and the
+    // portrait window. It steps out (only hidden) where a line's ink or a window would touch it
+    const title = hero.querySelector("[data-home-title]");
+    const range = document.createRange();
+    const touches = (a, b, g) => a.left < b.right + g && a.right + g > b.left &&
+      a.top < b.bottom + g && a.bottom + g > b.top;
+    const placeTicketV2 = () => {
+      const hanging = getComputedStyle(ticket).position === "absolute";
+      const a = ticket.getBoundingClientRect();
+      const blocked = hanging && [...title.querySelectorAll(".hd__tline"),
+        ...hero.querySelectorAll(".hd__portrait, .hd__side")].some((el) => {
+        if (el.matches(".hd__tline")) range.selectNodeContents(el);
+        const r = (el.matches(".hd__tline") ? range : el).getBoundingClientRect();
+        return r.width > 0 && touches(a, r, gap / 2);
+      });
+      ticket.toggleAttribute("data-tight", blocked);
+    };
     const gap = 24; // px the ticket keeps from the statement
     const minVw = 3.8; // the statement never goes below its old size (vw)
 
@@ -5905,6 +6120,7 @@ function initPrintMarks() {
     // up to its CSS size; when even the old size doesn't fit, the ticket steps out (only
     // hidden, so its box can still be measured). Tablets and phones stack them instead
     const placeTicket = () => {
+      if (ticket && native && !line && title) return placeTicketV2();
       if (!ticket || !line) return;
       if (grid) line.style.removeProperty("font-size");
       const hanging = !native || getComputedStyle(ticket).position === "absolute";
@@ -7151,10 +7367,13 @@ function initProjectPage() {
   const marks = ppEl("div", "pm");
   marks.setAttribute("aria-hidden", "true");
   marks.setAttribute("data-intro-skip", "");
+  // Sheets in the set: 2 since the Profile page went (home, project); 3 while a published
+  // site still links it
+  const sheets = document.querySelector('a[href="/the-profile"]') ? 3 : 2;
   marks.innerHTML = '<i class="pm__crop pm__crop--tl"></i><i class="pm__crop pm__crop--tr"></i>' +
     '<i class="pm__crop pm__crop--bl"></i><i class="pm__crop pm__crop--br"></i>' +
     '<i class="pm__reg"><i class="pm__reg-twin"></i></i><i class="pm__punch"></i>' +
-    '<span class="pm__slug pm__slug--plate">NR &middot; sheet 02/03 &middot; work ' +
+    '<span class="pm__slug pm__slug--plate">NR &middot; sheet 02/0' + sheets + ' &middot; work ' +
     '<span data-pm-index>&mdash;</span>/<span data-pm-total>&mdash;</span> &middot; ' +
     '<span data-pm-name></span> &middot; proof <span class="pm__date" data-pm-date></span></span>' +
     '<span class="pm__tone"><i></i><i></i><i></i><i></i><i></i></span>';

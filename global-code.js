@@ -4978,8 +4978,9 @@ function initHomeTitle() {
 // HOME: MY METHOD WINDOW ([data-home-method])
 // -----------------------------------------
 // The "My method" folder ([data-home-method-open]) opens a window over the blurred page:
-// the veil fades in, the window unrolls downwards, the text settles line by line. Soft eases
-// only. Close, Escape or a click anywhere but the text closes it.
+// the veil fades in, the window grows down from its title bar with its frame whole (a clip
+// would cut the bottom border off), the text's lines rise out of masks. Close, Escape or a
+// click anywhere but the text closes it.
 // Designer DOM, after section.hd inside the container:
 //   .hd__method[data-home-method][role=dialog][aria-modal][aria-labelledby]
 //     .hd__method-veil · .hd__method-box > .hd__method-actions (Close
@@ -4988,12 +4989,24 @@ function initHomeTitle() {
 // while it is open; focus goes to Close and back to the folder.
 
 const HOME_METHOD = {
+  // The curve of the window and of the lines (cubic-bezier)
+  curve: "0.38, 0.005, 0.215, 1",
   veil: { duration: 0.8, ease: "power2.out" },
-  win: { at: 0.12, y: 28, duration: 1.1, ease: "power3.out" },
+  win: { at: 0.1, y: 24, duration: 0.8 },
   actions: { at: 0.22, y: 12, duration: 0.8, ease: "power3.out" },
-  text: { at: 0.38, y: 14, duration: 0.9, ease: "power2.out", stagger: 0.08 },
+  // from: below the mask's room for descenders (0.14em, about 12% of a line), so no tip shows
+  lines: { at: 0.45, from: 118, duration: 0.6, stagger: 0.06 },
   close: { y: 10, duration: 0.5, veilAt: 0.08, veilDuration: 0.6, ease: "power2.inOut" },
 };
+
+// HOME_METHOD.curve as a GSAP ease (CustomEase), made once; a close stock ease without the plugin
+let homeMethodEase = null;
+function getHomeMethodEase() {
+  if (homeMethodEase) return homeMethodEase;
+  if (typeof CustomEase === "undefined") return (homeMethodEase = "power3.out");
+  gsap.registerPlugin(CustomEase);
+  return (homeMethodEase = CustomEase.create("homeMethod", HOME_METHOD.curve));
+}
 
 function initHomeMethod() {
   const root = nextPage.querySelector("[data-home-method]");
@@ -5004,8 +5017,10 @@ function initHomeMethod() {
   const { signal } = controller;
 
   const veil = root.querySelector(".hd__method-veil");
+  const box = root.querySelector(".hd__method-box");
   const actions = root.querySelector(".hd__method-actions");
   const win = root.querySelector(".hd__method-win");
+  const bar = win?.querySelector(".pf__win-bar");
   const paras = [...root.querySelectorAll(".hd__method-text p")];
   const closeBtn = root.querySelector(".hd__method-btn[data-home-method-close]");
   // Everything else on the page: out of reach while the window is open
@@ -5014,8 +5029,18 @@ function initHomeMethod() {
   let isOpen = false;
   let opener = null;
   let tl = null;
+  let split = null;
 
   gsap.set(parts, { autoAlpha: 0 });
+
+  // The lines exist only while they rise: once in, the paragraphs are whole again (a resize
+  // can't strand stale lines, and the text selects as usual)
+  const unsplit = () => {
+    split?.revert();
+    split = null;
+  };
+  // The window and its box back to their own layout
+  const settle = () => gsap.set([win, box], { clearProps: "height,overflow,minHeight" });
 
   const setOpen = (open) => {
     isOpen = open;
@@ -5030,17 +5055,30 @@ function initHomeMethod() {
     opener = from || null;
     tl?.kill();
     setOpen(true);
+    unsplit();
+    settle();
     if (reducedMotion) {
-      gsap.set(parts, { autoAlpha: 1, y: 0, clipPath: "none" });
-      gsap.set(paras, { autoAlpha: 1, y: 0 });
+      gsap.set(parts, { autoAlpha: 1, y: 0 });
     } else {
-      tl = gsap.timeline()
+      const ease = getHomeMethodEase();
+      // Measured while the overlay is still hidden (it keeps its layout): the box keeps its
+      // full height so the centred window doesn't drift up as it grows, and the window
+      // starts as its title bar inside a whole frame
+      const cs = getComputedStyle(win);
+      const shut = (bar?.offsetHeight || 0) + parseFloat(cs.borderTopWidth) +
+        parseFloat(cs.borderBottomWidth);
+      // (with its unit: GSAP skips a bare number for min-height)
+      gsap.set(box, { minHeight: `${box.offsetHeight}px` });
+      // Each line in its own mask, with room below for the descenders
+      split = SplitText.create(paras, { type: "lines", mask: "lines" });
+      gsap.set(split.masks, { paddingBottom: "0.14em", marginBottom: "-0.14em" });
+      tl = gsap.timeline({ onComplete: () => { unsplit(); settle(); } })
         .fromTo(veil, { autoAlpha: 0 }, { autoAlpha: 1, ...C.veil }, 0)
-        .fromTo(win, { autoAlpha: 1, y: C.win.y, clipPath: "inset(0% 0% 100% 0%)" }, {
+        .fromTo(win, { autoAlpha: 1, y: C.win.y, height: shut, overflow: "hidden" }, {
           y: 0,
-          clipPath: "inset(0% 0% 0% 0%)",
+          height: "auto",
           duration: C.win.duration,
-          ease: C.win.ease,
+          ease,
         }, C.win.at)
         // Visible from the start (only transparent): Close takes the focus at once
         .fromTo(actions, { opacity: 0, visibility: "inherit", y: C.actions.y }, {
@@ -5049,13 +5087,12 @@ function initHomeMethod() {
           duration: C.actions.duration,
           ease: C.actions.ease,
         }, C.actions.at)
-        .fromTo(paras, { autoAlpha: 0, y: C.text.y }, {
-          autoAlpha: 1,
-          y: 0,
-          duration: C.text.duration,
-          ease: C.text.ease,
-          stagger: C.text.stagger,
-        }, C.text.at);
+        .fromTo(split.lines, { yPercent: C.lines.from }, {
+          yPercent: 0,
+          duration: C.lines.duration,
+          ease,
+          stagger: C.lines.stagger,
+        }, C.lines.at);
     }
     requestAnimationFrame(() => closeBtn?.focus({ preventScroll: true }));
   };
@@ -5065,7 +5102,9 @@ function initHomeMethod() {
     tl?.kill();
     const done = () => {
       root.classList.remove("is-open");
-      gsap.set([win, actions, ...paras], { clearProps: "transform,clipPath" });
+      unsplit();
+      settle();
+      gsap.set([win, actions], { clearProps: "transform" });
     };
     // The page comes back first, so focus can return to the folder
     rest.forEach((el) => { el.inert = false; });
@@ -5118,8 +5157,9 @@ function initHomeMethod() {
   onPageLeave(() => {
     controller.abort();
     tl?.kill();
+    unsplit();
     rest.forEach((el) => { el.inert = false; });
-    gsap.set([...parts, ...paras], { clearProps: "all" });
+    gsap.set([...parts, box, ...paras].filter(Boolean), { clearProps: "all" });
     root.classList.remove("is-open");
     root.setAttribute("aria-hidden", "true");
   });

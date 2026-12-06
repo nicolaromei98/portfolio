@@ -6077,12 +6077,13 @@ function ppMediaReady(node) {
   });
 }
 
-// Dither print: one WebGL canvas over the window draws only the figures being printed, at
-// their place on screen and clipped to the scrolling column. The cloud and the 1-bit dither
-// are the project slider's: the paper is ahead of the cloud, the image behind it. When it has
-// passed, the real <img>/<video> takes over (GIFs animate, videos play). Every print
-// dispatches pp:printed on its box ({ delay } ms until it starts)
-function ppReveal(canvas, signal) {
+// Dither print: one offscreen WebGL context renders the figures being printed, each into a
+// canvas inside its own box. The cloud and the 1-bit dither are the project slider's: the
+// paper is ahead of the cloud, the image behind it. When it has passed, the real <img>/<video>
+// takes over (GIFs animate, videos play). Every print dispatches pp:printed on its box
+// ({ delay } ms until it starts). host: the [data-pp] page (.pp--plain without WebGL)
+function ppReveal(host, signal) {
+  const canvas = document.createElement("canvas");
   const printed = (box, delay) => {
     box.dataset.printed = "1";
     box.dispatchEvent(new CustomEvent("pp:printed", { detail: { delay } }));
@@ -6167,27 +6168,24 @@ function ppReveal(canvas, signal) {
   let onIn = plain();
   let teardown = () => {};
   if (!renderer) {
-    canvas.closest("[data-pp]")?.classList.add("pp--plain");
+    host.classList.add("pp--plain");
     return api;
   }
 
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  // Each print is drawn into its own 2D canvas inside the image's box, so it moves with the
+  // box: native scrolling carries it (the page on phones, the column on desktop). A fixed
+  // layer that chased the boxes from requestAnimationFrame lagged the threaded touch scroll,
+  // and its dither, pinned to the screen, crawled over the moving image: on phones every
+  // print shook while the page moved. The one WebGL context renders each print in its
+  // bottom-left corner, in device px, then the print is copied out
+  const pr = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(1);
   renderer.setClearColor(0x000000, 0);
-  const scene = new THREE.Scene();
+  // The mesh fills the viewport, whatever its size
   const camera = new THREE.OrthographicCamera(0, 1, 0, -1, -10, 10);
   const geometry = new THREE.PlaneGeometry(1, 1);
-  let W = 0,
-    H = 0;
-  const size = () => {
-    W = window.innerWidth;
-    H = window.innerHeight;
-    renderer.setSize(W, H, false);
-    camera.right = W;
-    camera.bottom = -H;
-    camera.updateProjectionMatrix();
-  };
-  size();
-  window.addEventListener("resize", size, { signal });
+  let glW = 0, // the context's size, grown to the largest print so far
+    glH = 0;
 
   const active = new Set();
   let frame = 0;
@@ -6231,18 +6229,29 @@ function ppReveal(canvas, signal) {
       depthTest: false,
     });
     const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(0.5, -0.5, 0);
+    const scene = new THREE.Scene();
     scene.add(mesh);
+    // The print's canvas, over the media (hidden until its print is done)
+    const print = document.createElement("canvas");
+    print.setAttribute("aria-hidden", "true");
+    print.style.cssText =
+      "position:absolute;left:0;top:0;width:100%;height:100%;display:block;pointer-events:none";
+    it.box.append(print);
+    const ctx = print.getContext("2d");
     // Figures that come in together print one after the other
     const now = performance.now();
     lastStart = Math.max(now, lastStart + PP.stagger);
-    Object.assign(it, { state: "running", mesh, material, map, field, t0: lastStart, shown: 0 });
+    Object.assign(it, { state: "running", scene, material, map, field, print, ctx, t0: lastStart,
+      shown: 0 });
     active.add(it);
     printed(it.box, lastStart - now);
     if (!frame) frame = requestAnimationFrame(draw);
   };
 
   const cleanup = (it) => {
-    scene.remove(it.mesh);
+    it.print.remove();
+    it.print.width = it.print.height = 0; // iOS caps the memory all canvases may hold
     it.material.dispose();
     it.map.dispose();
     it.field.dispose();
@@ -6250,33 +6259,43 @@ function ppReveal(canvas, signal) {
     it.state = "done";
   };
 
+  // One frame of a print, at the box's current size (a rotation can change it mid-print)
+  const paint = (it, t) => {
+    const r = it.box.getBoundingClientRect();
+    const w = Math.round(r.width * pr);
+    const h = Math.round(r.height * pr);
+    if (!w || !h) return;
+    if (it.print.width !== w || it.print.height !== h) {
+      it.print.width = w;
+      it.print.height = h;
+    }
+    if (w > glW || h > glH) {
+      glW = Math.max(glW, w);
+      glH = Math.max(glH, h);
+      renderer.setSize(glW, glH, false);
+    }
+    renderer.setViewport(0, 0, w, h);
+    it.material.uniforms.progress.value = t;
+    it.material.uniforms.rect.value.set(0, 0, w, h);
+    renderer.render(it.scene, camera);
+    // Copied in the same task: the drawing buffer is still there
+    it.ctx.clearRect(0, 0, w, h);
+    it.ctx.drawImage(canvas, 0, glH - h, w, h, 0, 0, w, h);
+  };
+
   const draw = (now) => {
     frame = 0;
-    const clip = root ? root.getBoundingClientRect() : { left: 0, top: 0, width: W, height: H };
-    const pr = renderer.getPixelRatio();
-    renderer.setScissorTest(true);
-    renderer.setScissor(clip.left, H - (clip.top + clip.height), clip.width, clip.height);
     for (const it of active) {
-      const r = it.box.getBoundingClientRect();
       const t = Math.min(1, Math.max(0, (now - it.t0) / PP.print));
-      it.material.uniforms.progress.value = t;
-      it.mesh.position.set(r.left + r.width / 2, -(r.top + r.height / 2), 0);
-      it.mesh.scale.set(r.width, r.height, 1);
-      it.material.uniforms.rect.value.set(r.left * pr, (H - r.bottom) * pr, r.width * pr, r
-        .height * pr);
-      // Done: the real element shows under the last frame, the mesh goes the next one
+      paint(it, t);
+      // Done: the real element shows under the last frame, the print goes the next one
       if (t >= 1) {
         it.node.classList.remove("is-pending");
         it.shown++;
       }
     }
-    renderer.render(scene, camera);
     [...active].forEach((it) => it.shown > 1 && cleanup(it));
     if (active.size) frame = requestAnimationFrame(draw);
-    else {
-      renderer.setScissorTest(false);
-      renderer.clear();
-    }
   };
 
   onIn = (it) => {
@@ -6721,11 +6740,7 @@ function initProjectPage() {
   if (nav && total) thumbs = ppThumbs(nav, figures, goTo, signal);
 
   // -- The dither print
-  const gl = ppEl("canvas", "pp__gl");
-  gl.setAttribute("aria-hidden", "true");
-  gl.setAttribute("data-intro-skip", "");
-  root.append(gl);
-  const reveal = ppReveal(gl, signal);
+  const reveal = ppReveal(root, signal);
   figures.forEach((f) => reveal.add(f.box));
 
   // -- The proportions: every window gets its media's own as soon as it is known

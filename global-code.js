@@ -1342,6 +1342,12 @@ const Dither = (() => {
 // the first paint. Written only when the intro plays once per tab session
 const PRELOADER_SEEN_KEY = "preloader_seen_session";
 
+// How much faster texts appear than the base timings written below (1 = as designed).
+// Divides the heading line reveals, the intro fade of texts, the scrambles and the text
+// line reveals of the My method window and the AI slides
+const TEXT_SPEED = 1.2;
+const textTime = (seconds) => seconds / TEXT_SPEED;
+
 const PAGE_INTRO = {
   oncePerSession: false, // true: only the first hard load of the tab session composes
   spread: 0.9, // s, every element starts at a random time within this window
@@ -1543,7 +1549,7 @@ function fadeIntroItem(item, elapsed) {
 
   const play = () => gsap.to(el, {
     opacity: item.to,
-    duration: C.fade,
+    duration: item.text ? textTime(C.fade) : C.fade,
     ease: C.ease,
     delay: Math.max(0, item.slot - elapsed()),
     onComplete: () => {
@@ -1623,10 +1629,13 @@ function runPageIntro(next) {
       return null;
     };
     const firstInside = new Map(); // box -> earliest slot of what it holds
+    // Texts (one piece of text, or a [data-intro-unit] statement) on the TEXT_SPEED clock
+    const isText = (el) => isTextLeaf(el) || el.hasAttribute("data-intro-unit");
+    const texts = new Set(targets.filter(isText));
     for (let i = targets.length - 1; i >= 0; i--) { // reversed document order: contents first
       const el = targets[i];
       let slot = firstInside.has(el) ? Math.max(0, firstInside.get(el) - C.nestGap) :
-        Math.random() * C.spread;
+        Math.random() * (texts.has(el) ? textTime(C.spread) : C.spread);
       if (isBig(el)) slot = Math.min(slot, Math.random() * C.boxSpread);
       slots.set(el, slot);
       const box = holder(el);
@@ -1652,6 +1661,7 @@ function runPageIntro(next) {
         opacity: el.style.opacity,
         transition: el.style.transition,
         slot: slotFor(el),
+        text: texts.has(el),
       };
       if (transitionsOpacity(s)) el.style.transition = "none";
       return item;
@@ -1742,7 +1752,7 @@ function initNotFound() {
 // [data-split="heading"] (it used to be split by three scripts at once). The head CSS
 // keeps the heading hidden until it is split here.
 const HEADING_REVEAL = {
-  default: { duration: 0.85, stagger: 0.05, start: "top 95%" },
+  default: { duration: textTime(0.85), stagger: textTime(0.05), start: "top 95%" },
 };
 
 // Masked lines: SplitText lines, each with an inner wrapper that slides inside the mask.
@@ -5074,7 +5084,7 @@ const HOME_METHOD = {
   win: { at: 0.1, y: 24, duration: 0.8 },
   actions: { at: 0.22, y: 12, duration: 0.8, ease: "power3.out" },
   // from: below the mask's room for descenders (0.14em, about 12% of a line), so no tip shows
-  lines: { at: 0.45, from: 118, duration: 0.6, stagger: 0.06 },
+  lines: { at: 0.45, from: 118, duration: textTime(0.6), stagger: textTime(0.06) },
   close: { y: 10, duration: 0.5, veilAt: 0.08, veilDuration: 0.6, ease: "power2.inOut" },
 };
 
@@ -5671,7 +5681,7 @@ function swapLabelText(el, value) {
   }
   gsap.registerPlugin(ScrambleTextPlugin);
   gsap.to(el, {
-    duration: 0.6,
+    duration: textTime(0.6),
     ease: "none",
     scrambleText: { text: value, chars: "upperCase", speed: 0.6 },
   });
@@ -5728,14 +5738,15 @@ function scrambleWords(el, value, duration = 0.6) {
 
   const state = { p: 0 };
   let drawn = "";
+  const time = textTime(duration);
   el._scramble = gsap.to(state, {
     p: 1,
-    duration,
+    duration: time,
     ease: "none",
     onUpdate: () => {
       // New shuffle every 45ms (or when one more letter settles), not every frame
       const shown = Math.floor(state.p * chars.length);
-      const key = `${shown}:${Math.floor(state.p * duration / 0.045)}`;
+      const key = `${shown}:${Math.floor(state.p * time / 0.045)}`;
       if (key === drawn) return;
       drawn = key;
       el.textContent = frame(shown);
@@ -7234,9 +7245,9 @@ function initAiExplorationSlider() {
           if (otherLines.length) {
             tl.to(otherLines, {
               y: "0%",
-              duration: 1,
+              duration: textTime(1),
               ease: "power4.out",
-              stagger: 0.05
+              stagger: textTime(0.05)
             }, 0.75);
           }
 

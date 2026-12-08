@@ -1506,9 +1506,11 @@ function collectIntroTargets(page) {
         continue;
       }
 
-      // [data-intro-unit]: a text made of blocks that still composes as one (the home statement)
+      // [data-intro-unit]: a text made of blocks that still composes as one (the home statement),
+      // unless its lines print (TEXT PRINT): then each line comes at its own slot
       const unit = INTRO_UNIT.test(child.tagName) || isTextLeaf(child) ||
-        child.hasAttribute("data-intro-unit");
+        (child.hasAttribute("data-intro-unit") &&
+          !child.querySelector("[data-text-print]:not(canvas)"));
       // Opacity driven by another script: leave it alone, what sits in it still composes
       const owned = child.style.opacity !== "" || child.style.visibility !== "";
       let target = !owned && (unit || isPainted(s, pageBg)) && inFirstScreen(child);
@@ -1705,34 +1707,42 @@ function runPageIntro(next) {
 // TEXT PRINT (texts print in dots, with the cloud of the photos)
 // -----------------------------------------
 
-// A text waits under its paper: a canvas over it, filled with the flat colour it sits on.
-// When the text is shown the paper opens with the cloud of the photo prints (the same field:
-// rank-equalised fbm and its turbulence) in the 8×8 Bayer order, one device pixel per dot as
-// in the photos' dither: the text shows through sparse dots first, then solid. Texts and photos
-// read as one print. Every page. Only on flat paper: a text over an image or a see-through
-// fill, over or under something else painted (media, a background image, a box of another
-// colour, another text), or whose colour is too close to the paper found (a fill painted by a
-// pseudo-element) is left as it was
+// A text waits hidden, then prints with the cloud of the photo prints (the same field:
+// rank-equalised fbm and its turbulence) in the 8×8 Bayer order: sparse dots first, then
+// solid. Texts and photos read as one print. Two ways to hide it:
+// - paper: a canvas over the text, filled with the flat colour it sits on, opens dot by dot.
+//   For a text alone on a flat fill.
+// - ink: the text box itself is hidden (visibility) and a canvas draws its glyphs dot by dot,
+//   in their own colours, so what is around and under them (the home's show-through copy, a
+//   neighbour) stays as it is. For a text on a flat fill that something else painted
+//   overlaps (another text, a line, a box of another colour).
+// One device pixel per dot, coarser for big type (a halftone). Left as it was: a text over
+// media (an image, a video, WebGL), over a background image, a see-through or blended fill,
+// or whose colour is too close to the paper found (a fill painted by a pseudo-element)
 const TEXT_PRINT = {
   // Never printed: the sheet and the overlays, texts with their own reveal or effect (headings,
-  // the home statement and its show-through copy, the AI slides, the My method window), the
-  // print marks, the window bars and status, decoration
-  skip: ".preloader, .crt-overlay, [data-split='heading'], [data-home-title], .hd__ghost, " +
+  // the AI slides), the My method window (it prints its texts when it opens), the print marks,
+  // the window bars and status, decoration (the statement's show-through copy prints with it)
+  skip: ".preloader, .crt-overlay, [data-split='heading'], .hd__ghost, " +
     ".ai__slider, [data-home-method], .pm, .pf__win-bar, .pp__status, [aria-hidden='true'], " +
     "script, style, template",
   overlays: ".preloader, .crt-overlay", // above everything: they paint under no text
   // Boxes a script fills with WebGL after the texts are covered: media from the start
   hosts: "[data-lab-stage]",
-  // A text inside one of these shows at once when pointed at or focused: hover and focus can
-  // change its look under the paper (a folder label turning black)
-  interactive: "a, button, [role='button'], [tabindex], label, summary",
+  // A text inside one of these shows at once when pointed at or focused from the keyboard:
+  // hover and focus can change its look under the paper (a folder label turning black)
+  interactive: "a, button, [role='button'], [tabindex]:not([tabindex='-1']), label, summary",
   duration: 0.5, // s, one text from its first dots to clean (divided by TEXT_SPEED)
   feature: 120, // CSS px, size of the cloud's blobs
   fieldCell: 4, // CSS px per texel of the cloud's shape
   turbulence: 50, // CSS px, period of the turbulence
   ramp: 0.32, // share of the cloud's travel a spot takes from its first dot to solid
   boil: 0.12, // turbulence strength, as in the photos' cloud
+  dotsPerEm: 80, // at most: big type prints in coarser dots (the home statement: about 1.4 px)
+  maxDots: 400000, // dots per text at most
+  maxPixels: 800000, // pixels of an ink canvas at most (its glyphs, at device resolution)
   pad: 0.2, // em of paper around the text box (ascenders, descenders, overhangs)
+  inkPad: 0.25, // em of room around the glyphs on an ink canvas (overhangs)
   minContrast: 0.18, // luminance gap between the text and the paper found, below it: no print
   bandJitter: 0.15, // s, random start after the page transition's band uncovers a text
   threshold: 0.5, // share of a text in view before it prints (scrolled into view)
@@ -1741,6 +1751,10 @@ const TEXT_PRINT = {
   reach: 8, // CSS px, most the paper reaches out for inline bits painting past the text box
   touch: 9, // CSS px², overlap with another painter still taken as touching (a crop mark's corner)
 };
+
+// Texts that print together, the second laid out as the first (the home statement and its
+// show-through copy): set by the page script, read by initTextPrint
+const textPrintTwins = new WeakMap();
 
 const TextPrint = (() => {
   const C = TEXT_PRINT;
@@ -1781,8 +1795,22 @@ const TextPrint = (() => {
     return own && own[3] > 0 ? (el.parentElement ? paperOf(el.parentElement) : null) : under;
   }
 
-  // The link or button a text sits in, when it is pointed at or focused
-  const engaged = (el) => !!el.closest(C.interactive)?.matches(":hover, :focus-within");
+  // A focus a script sets after a click doesn't change how a link looks: only a keyboard one
+  const focusVisible = (el) => {
+    try {
+      return el.matches(":focus-visible");
+    } catch (e) {
+      return true;
+    }
+  };
+
+  // The link or button a text sits in, when it is pointed at or focused from the keyboard
+  const engaged = (el) => {
+    const host = el.closest(C.interactive);
+    if (!host) return false;
+    const focused = document.activeElement;
+    return host.matches(":hover") || (!!focused && host.contains(focused) && focusVisible(focused));
+  };
 
   // The paper under el, or null when el can't print there
   const paper = (el) => (reducedMotion || !el.isConnected || engaged(el) ? null :
@@ -1790,16 +1818,19 @@ const TextPrint = (() => {
 
   // A script rewriting a text under its paper (a scramble, a swap of the copy) drops the canvas
   // with the old content: it goes back at once, before the frame is painted, and the new text
-  // still prints at its time
+  // still prints at its time. Ink already drawn holds the old glyphs: the new text shows as is
   const keep = new MutationObserver((records) => {
     for (const r of records) {
       const it = covers.get(r.target);
-      if (it && it.state !== "done" && it.canvas.parentNode !== r.target) r.target.append(it.canvas);
+      if (!it || it.state === "done" || it.canvas.parentNode === r.target) continue;
+      if (it.mode === "ink" && it.state === "printing") release(it);
+      else r.target.append(it.canvas);
     }
   });
 
-  // Pointed at or focused: the texts of that link show at once, as they are
+  // Pointed at or focused from the keyboard: the texts of that link show at once, as they are
   const reach = (e) => {
+    if (e.type === "focusin" && !focusVisible(e.target)) return;
     const host = e.target?.closest?.(C.interactive);
     if (!host || !covers.size) return;
     covers.forEach((it) => {
@@ -1812,29 +1843,59 @@ const TextPrint = (() => {
   // The paper around the text box, in CSS px
   const padOf = (el) => Math.max(2, Math.ceil(parseFloat(getComputedStyle(el).fontSize) * C.pad));
 
-  // Hides el under its paper (closed until play). pads: [top, right, bottom, left] CSS px of
-  // paper around the box (default: padOf on every side). null when el can't print
-  function cover(el, pads = null, found = paper(el)) {
+  // Dots per CSS px for a w × h CSS px print of el: device pixels, coarser for big type and
+  // for big prints
+  const density = (el, w, h) => {
+    const size = parseFloat(getComputedStyle(el).fontSize) || 16;
+    const k = Math.min(window.devicePixelRatio || 1, 2, C.dotsPerEm / size);
+    return Math.min(k, Math.sqrt(C.maxDots / Math.max(1, w * h)));
+  };
+
+  // Hides el until it prints. opts.ink: the ink way (see above), with opts.geo the element
+  // whose layout the glyphs take (a copy laid out the same). The paper way: opts.pads [top,
+  // right, bottom, left] CSS px of paper around the box (default padOf), opts.found its colour
+  // (default paper(el)). null when el can't print
+  function cover(el, opts = {}) {
     if (covers.has(el)) return covers.get(el);
-    if (!found) return null;
+    const ink = !!opts.ink;
+    const found = ink ? null : opts.found || paper(el);
+    if (ink ? reducedMotion || !el.isConnected : !found) return null;
     const s = getComputedStyle(el);
-    const [pt, pr, pb, pl] = pads || Array(4).fill(padOf(el));
     const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 0; // no bitmap until it prints: the CSS fill is the paper
+    canvas.width = canvas.height = 0; // no bitmap until it prints
     canvas.setAttribute("aria-hidden", "true");
     canvas.setAttribute("data-text-print", "");
-    canvas.style.cssText = `position:absolute;left:${-pl}px;top:${-pt}px;` +
-      `width:calc(100% + ${pl + pr}px);height:calc(100% + ${pt + pb}px);margin:0;padding:0;` +
-      "border:0;max-width:none;display:block;pointer-events:none;image-rendering:pixelated;" +
-      `background:rgb(${found[0]},${found[1]},${found[2]})`;
-    const it = { el, canvas, pads: [pt, pr, pb, pl], paper: found, position: el.style.position,
-      state: "covered" };
+    const base = "position:absolute;margin:0;padding:0;border:0;max-width:none;display:block;" +
+      "pointer-events:none;image-rendering:pixelated;";
+    const it = { el, canvas, mode: ink ? "ink" : "paper", geo: opts.geo || el, paper: found,
+      position: el.style.position, visibility: el.style.visibility, state: "covered" };
+    if (ink) {
+      // Placed on its glyphs when it prints; seen inside its hidden text
+      canvas.style.cssText = base + "left:0;top:0;width:0;height:0;visibility:visible";
+      el.style.visibility = "hidden";
+    } else {
+      // Until it prints the CSS fill is the paper
+      const [pt, pr, pb, pl] = opts.pads || Array(4).fill(padOf(el));
+      it.pads = [pt, pr, pb, pl];
+      canvas.style.cssText = base + `left:${-pl}px;top:${-pt}px;` +
+        `width:calc(100% + ${pl + pr}px);height:calc(100% + ${pt + pb}px);` +
+        `background:rgb(${found[0]},${found[1]},${found[2]})`;
+    }
     if (s.position === "static") el.style.position = "relative";
     el.setAttribute("data-text-print", "");
     el.append(canvas);
     covers.set(el, it);
     keep.observe(el, { childList: true });
     return it;
+  }
+
+  // back prints with front, its glyphs where front has its own (the show-through copy).
+  // Nothing when back isn't laid out (the copy is hidden on phones)
+  function pair(front, back) {
+    const it = covers.get(front);
+    if (!it || !back || !back.getClientRects().length) return;
+    const twin = cover(back, { ink: true, geo: front });
+    if (twin) it.twin = twin;
   }
 
   // The cloud over a cols × rows grid of dots (k dots per CSS px): when each dot opens is
@@ -1886,32 +1947,161 @@ const TextPrint = (() => {
     return { a, sl };
   }
 
+  // Ink: the glyphs of it.el in their own colours, where it.geo lays them out, in local CSS px
+  // (a window still scaling around them changes nothing), drawn once on a canvas of their own.
+  // Each character goes where the page puts it, so kerning and letter spacing match. null when
+  // there is nothing to draw
+  function glyphs(it) {
+    const { el, geo } = it;
+    const box = geo.getBoundingClientRect();
+    const sx = geo.offsetWidth ? box.width / geo.offsetWidth : 1;
+    const sy = geo.offsetHeight ? box.height / geo.offsetHeight : 1;
+    if (!sx || !sy) return null;
+    const textsOf = (root) => {
+      const out = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) out.push(walker.currentNode);
+      return out;
+    };
+    const own = textsOf(el);
+    const from = geo === el ? own : textsOf(geo);
+    if (own.length !== from.length) return null;
+
+    const range = document.createRange();
+    const runs = [];
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity, em = 0;
+    own.forEach((node, n) => {
+      const src = from[n];
+      const parent = node.parentElement;
+      const s = getComputedStyle(parent);
+      let alpha = 1; // opacity of the boxes between the text and el
+      for (let q = parent; q && q !== el; q = q.parentElement) {
+        alpha *= parseFloat(getComputedStyle(q).opacity);
+      }
+      if (!alpha) return;
+      em = Math.max(em, parseFloat(s.fontSize) || 0);
+      const run = { font: `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`,
+        color: s.webkitTextFillColor || s.color, alpha, chars: [] };
+      const text = node.data;
+      let wordStart = true;
+      for (let i = 0; i < text.length && i < src.data.length;) {
+        const len = text.codePointAt(i) > 0xffff ? 2 : 1;
+        let ch = text.slice(i, i + len);
+        range.setStart(src, i);
+        range.setEnd(src, i + len);
+        i += len;
+        if (!ch.trim()) {
+          wordStart = true;
+          continue;
+        }
+        const r = range.getBoundingClientRect();
+        if (!r.width && !r.height) continue;
+        if (s.textTransform === "uppercase") ch = ch.toUpperCase();
+        else if (s.textTransform === "lowercase") ch = ch.toLowerCase();
+        else if (s.textTransform === "capitalize" && wordStart) ch = ch.toUpperCase();
+        wordStart = false;
+        const x = (r.left - box.left) / sx - geo.clientLeft;
+        const y = (r.top - box.top) / sy - geo.clientTop;
+        const w = r.width / sx;
+        const h = r.height / sy;
+        run.chars.push([ch, x, y, h]);
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x + w);
+        bottom = Math.max(bottom, y + h);
+      }
+      if (run.chars.length) runs.push(run);
+    });
+    if (!runs.length) return null;
+
+    const pad = Math.ceil(em * C.inkPad);
+    left = Math.floor(left) - pad;
+    top = Math.floor(top) - pad;
+    const w = Math.ceil(right) + pad - left;
+    const h = Math.ceil(bottom) + pad - top;
+    // The copy behind the page is blurred and faint: its glyphs at the dots' resolution
+    const kd = density(el, w, h);
+    const kp = geo === el ? Math.min(window.devicePixelRatio || 1, 2,
+      Math.sqrt(C.maxPixels / Math.max(1, w * h))) : kd;
+    const cols = Math.max(1, Math.round(w * kp));
+    const rows = Math.max(1, Math.round(h * kp));
+    const dcols = Math.max(1, Math.round(w * kd));
+    const drows = Math.max(1, Math.round(h * kd));
+
+    const glyph = document.createElement("canvas");
+    glyph.width = cols;
+    glyph.height = rows;
+    const gctx = glyph.getContext("2d");
+    gctx.setTransform(kp, 0, 0, kp, -left * kp, -top * kp);
+    gctx.textBaseline = "alphabetic";
+    for (const run of runs) {
+      gctx.font = run.font;
+      gctx.fillStyle = run.color;
+      gctx.globalAlpha = run.alpha;
+      // A character's box is its font's ascent + descent: the baseline sits at the ascent
+      const m = gctx.measureText(run.chars[0][0]);
+      const asc = m.fontBoundingBoxAscent;
+      const share = asc > 0 && m.fontBoundingBoxDescent >= 0 ?
+        asc / (asc + m.fontBoundingBoxDescent) : 0.8;
+      for (const [ch, x, y, hh] of run.chars) gctx.fillText(ch, x, y + hh * share);
+    }
+    return { left, top, w, h, kd, cols, rows, dcols, drows, glyph };
+  }
+
   // The cloud's front runs from before the first dot to past the last one
   const START = -C.boil / 2;
   const END = 1 + C.boil / 2 + C.ramp;
 
+  // Paper: a dot is paper until the front reaches it
   function draw(it, p) {
     const front = START + (END - START) * p;
     const inv = 1 / C.ramp;
-    const { a, sl, px, cols, rows, ink } = it;
+    const { a, sl, px, cols, rows, paperPx } = it;
     for (let y = 0, i = 0; y < rows; y++) {
       const row = (y & 7) << 3;
       for (let x = 0; x < cols; x++, i++) {
-        px[i] = (front - a[i] - sl[i] * p) * inv > BAYER8[row | (x & 7)] ? 0 : ink;
+        px[i] = (front - a[i] - sl[i] * p) * inv > BAYER8[row | (x & 7)] ? 0 : paperPx;
       }
     }
     it.ctx.putImageData(it.img, 0, 0);
   }
 
+  // Ink: the dots the front has reached, as a mask (one pixel per dot), scaled up square over
+  // the glyphs: the glyphs show only inside open dots
+  function drawInk(it, p) {
+    const front = START + (END - START) * p;
+    const inv = 1 / C.ramp;
+    const { a, sl, px, dcols, drows } = it;
+    for (let y = 0, i = 0; y < drows; y++) {
+      const row = (y & 7) << 3;
+      for (let x = 0; x < dcols; x++, i++) {
+        px[i] = (front - a[i] - sl[i] * p) * inv > BAYER8[row | (x & 7)] ? 0xffffffff : 0;
+      }
+    }
+    it.mctx.putImageData(it.img, 0, 0);
+    const c = it.ctx;
+    c.globalCompositeOperation = "copy";
+    c.imageSmoothingEnabled = false;
+    c.drawImage(it.mask, 0, 0, it.cols, it.rows);
+    c.globalCompositeOperation = "source-in";
+    c.drawImage(it.glyph, 0, 0);
+  }
+
   function release(it) {
+    if (it.state === "done") return;
     active.delete(it);
     if (covers.get(it.el) === it) covers.delete(it.el);
     it.canvas.remove();
     it.canvas.width = it.canvas.height = 0; // iOS caps the memory all canvases may hold
     it.el.removeAttribute("data-text-print");
     it.el.style.position = it.position;
+    if (it.mode === "ink") it.el.style.visibility = it.visibility;
     it.state = "done";
-    it.a = it.sl = it.img = it.px = it.ctx = null;
+    if (it.glyph) it.glyph.width = it.glyph.height = 0;
+    if (it.mask) it.mask.width = it.mask.height = 0;
+    it.a = it.sl = it.img = it.px = it.ctx = it.glyph = it.mask = it.mctx = null;
+    // A copy still waiting goes with its text (shown at once: pointed at, rewritten)
+    if (it.twin && it.twin.state !== "printing") release(it.twin);
   }
 
   function tick() {
@@ -1923,7 +2113,19 @@ const TextPrint = (() => {
       }
       const p = (now - it.t0) / it.dur;
       if (p >= 1) release(it);
-      else if (p >= 0) draw(it, p);
+      else if (p >= 0) {
+        if (it.mode === "ink") {
+          // The canvas is visible inside its hidden text: it hides with a box above that CSS
+          // hides meanwhile (the home ticket stepping out)
+          const up = it.el.parentElement;
+          const seen = !up || getComputedStyle(up).visibility === "visible";
+          if (seen !== it.seen) {
+            it.seen = seen;
+            it.canvas.style.visibility = seen ? "visible" : "hidden";
+          }
+          drawInk(it, p);
+        } else draw(it, p);
+      }
     }
     if (!active.size) {
       gsap.ticker.remove(tick);
@@ -1931,9 +2133,34 @@ const TextPrint = (() => {
     }
   }
 
-  // Prints el (covered first if it wasn't) after delay seconds. False when it can't print
-  function play(el, delay = 0) {
-    const it = covers.get(el) || cover(el);
+  // The faces el's text is drawn in that are not loaded yet. A family also installed on the
+  // computer passes check() while its web face still loads: a face of it loading counts too
+  const unquote = (family) => family.trim().replace(/^["']|["']$/g, "");
+  const fontsDue = (el) => {
+    if (!document.fonts?.check) return [];
+    const due = new Set();
+    let loading = null; // families with a face still loading
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.data.trim()) continue;
+      const s = getComputedStyle(node.parentElement);
+      const font = `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+      loading ||= new Set([...document.fonts].filter((f) => f.status === "loading")
+        .map((f) => unquote(f.family)));
+      try {
+        if (loading.has(unquote(s.fontFamily.split(",")[0])) ||
+          !document.fonts.check(font, node.data)) due.add(font);
+      } catch (e) {} // a font string the browser can't parse: drawn as it comes
+    }
+    return [...due];
+  };
+
+  // Prints el, still covered, after delay seconds, with its twin. False when it can't print:
+  // never covered, or shown already (pointed at, rewritten, dropped: never covered again).
+  // field: the cloud of the text it is the twin of, when laid out the same
+  function play(el, delay = 0, field = null) {
+    const it = covers.get(el);
     if (!it) return false;
     if (it.state !== "covered") return true;
     if (!it.canvas.isConnected || engaged(el)) { // gone with its text, or pointed at: as it is
@@ -1945,41 +2172,79 @@ const TextPrint = (() => {
       release(it);
       return false;
     }
-    const k = Math.min(window.devicePixelRatio || 1, 2);
-    const [pt, pr, pb, pl] = it.pads;
-    const w = r.width + pl + pr;
-    const h = r.height + pt + pb;
-    const cols = Math.max(1, Math.round(w * k));
-    const rows = Math.max(1, Math.round(h * k));
-    Object.assign(it, cloud(w, h, k, cols, rows));
+    const at = performance.now() + Math.max(0, delay) * 1000;
+    // Ink draws the glyphs: a face of its own still loading would draw the fallback. Only its
+    // own faces (the page's other kits can land seconds later), and only once
+    const due = it.mode === "ink" && !it.fontsWaited ? fontsDue(el) : [];
+    if (due.length) {
+      it.state = "waiting";
+      it.fontsWaited = true;
+      Promise.all(due.map((f) => document.fonts.load(f).catch(() => {}))).then(() => {
+        if (it.state !== "waiting") return;
+        it.state = "covered";
+        play(el, Math.max(0, at - performance.now()) / 1000, field);
+      });
+      return true;
+    }
 
-    it.canvas.width = cols;
-    it.canvas.height = rows;
-    it.ctx = it.canvas.getContext("2d");
-    it.img = it.ctx.createImageData(cols, rows);
-    it.px = new Uint32Array(it.img.data.buffer);
-    // The paper as one 32-bit pixel (little-endian RGBA)
-    it.ink = ((255 << 24) | (it.paper[2] << 16) | (it.paper[1] << 8) | it.paper[0]) >>> 0;
-    it.px.fill(it.ink);
-    it.ctx.putImageData(it.img, 0, 0);
-    it.canvas.style.background = "none";
-    Object.assign(it, { cols, rows, state: "printing" });
-    it.t0 = performance.now() + Math.max(0, delay) * 1000;
+    if (it.mode === "ink") {
+      const g = glyphs(it);
+      if (!g) {
+        release(it);
+        return false;
+      }
+      const same = field && field.dcols === g.dcols && field.drows === g.drows;
+      Object.assign(it, g, same ? { a: field.a, sl: field.sl } :
+        cloud(g.w, g.h, g.kd, g.dcols, g.drows));
+      Object.assign(it.canvas.style, { left: `${g.left}px`, top: `${g.top}px`,
+        width: `${g.w}px`, height: `${g.h}px` });
+      it.canvas.width = g.cols; // clear until its first dots
+      it.canvas.height = g.rows;
+      it.ctx = it.canvas.getContext("2d");
+      it.mask = document.createElement("canvas");
+      it.mask.width = g.dcols;
+      it.mask.height = g.drows;
+      it.mctx = it.mask.getContext("2d");
+      it.img = it.mctx.createImageData(g.dcols, g.drows);
+      it.px = new Uint32Array(it.img.data.buffer);
+    } else {
+      // Its layout size: an ancestor still scaling (a window opening) doesn't change it
+      const [pt, pr, pb, pl] = it.pads;
+      const w = (el.offsetWidth || r.width) + pl + pr;
+      const h = (el.offsetHeight || r.height) + pt + pb;
+      const k = density(el, w, h);
+      const cols = Math.max(1, Math.round(w * k));
+      const rows = Math.max(1, Math.round(h * k));
+      Object.assign(it, cloud(w, h, k, cols, rows), { cols, rows });
+      it.canvas.width = cols;
+      it.canvas.height = rows;
+      it.ctx = it.canvas.getContext("2d");
+      it.img = it.ctx.createImageData(cols, rows);
+      it.px = new Uint32Array(it.img.data.buffer);
+      // The paper as one 32-bit pixel (little-endian RGBA)
+      it.paperPx = ((255 << 24) | (it.paper[2] << 16) | (it.paper[1] << 8) | it.paper[0]) >>> 0;
+      it.px.fill(it.paperPx);
+      it.ctx.putImageData(it.img, 0, 0);
+      it.canvas.style.background = "none";
+    }
+    it.state = "printing";
+    it.t0 = at;
     it.dur = textTime(C.duration) * 1000;
     active.add(it);
     if (!ticking) {
       ticking = true;
       gsap.ticker.add(tick);
     }
+    if (it.twin) play(it.twin.el, delay, { a: it.a, sl: it.sl, dcols: it.dcols, drows: it.drows });
     return true;
   }
 
-  // Drops every cover of a page that is leaving
-  function drop(page) {
-    covers.forEach((it) => page.contains(it.el) && release(it));
+  // Drops every cover inside root (a page that is leaving, a window closing)
+  function drop(root) {
+    covers.forEach((it) => root.contains(it.el) && release(it));
   }
 
-  return { paper, padOf, cover, play, drop, has: (el) => covers.has(el) };
+  return { paper, padOf, cover, pair, play, drop, has: (el) => covers.has(el) };
 })();
 
 // Per page: covers a text written after initTextPrint (see printLate)
@@ -2068,18 +2333,38 @@ function initTextPrint() {
       // A plain opaque fill matters only where it differs from a text's paper
       const plain = filled && !media && !ownText && !lined && s.backgroundImage === "none" &&
         (fill.length < 4 || fill[3] >= 1);
-      painters.push({ el, rect, fill: plain ? fill : null });
+      painters.push({ el, rect, fill: plain ? fill : null, media });
     }
   };
   scan();
 
-  // A text over or under another painter keeps its look. Otherwise its paper reaches out
-  // padOf on each side, but never past half the gap to a neighbour: a paper still closed
-  // never hides the edge of a text already printed
+  // A box that paints nothing but its text (no fill, border, shadow or media in it): the ink
+  // way hides it whole while it prints
+  const bare = (el) => [el, ...el.querySelectorAll("*")].every((d) => {
+    if (d.matches("canvas[data-text-print]")) return true;
+    if (/^(IMG|VIDEO|CANVAS|IFRAME|PICTURE|svg)$/.test(d.tagName)) return false;
+    const s = getComputedStyle(d);
+    return s.backgroundImage === "none" && s.boxShadow === "none" &&
+      isTransparent(s.backgroundColor) && ["Top", "Right", "Bottom", "Left"].every((side) =>
+        !(parseFloat(s[`border${side}Width`]) > 0) || s[`border${side}Style`] === "none");
+  });
+
+  // The way a text prints. Over or under media (an image, a video, WebGL): it keeps its look.
+  // Over or under another painter (another text, a line, a box of another colour): the ink
+  // way, when its box paints nothing else. Otherwise its paper reaches out padOf on each side,
+  // but never past half the gap to a neighbour: a paper still closed never hides the edge of
+  // a text already printed. The copy that prints with it is no neighbour
   const fit = (el) => {
     const found = TextPrint.paper(el);
     if (!found) return null;
+    const twin = textPrintTwins.get(el);
+    let ink = false;
     const r = el.getBoundingClientRect();
+    // Where its glyphs are: media over its box but clear of them (a picture beside a line set
+    // in a full-width box) leaves it the ink way
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const t = range.getBoundingClientRect();
     // Inline bits painting past the text box (a highlight's padding) are always under the paper
     const need = [0, 0, 0, 0];
     for (const d of el.querySelectorAll("*")) {
@@ -2098,12 +2383,18 @@ function initTextPrint() {
     const limit = (i, gap) => { pads[i] = Math.max(need[i], Math.min(pads[i], half(gap))); };
     for (const p of painters) {
       if (p.el === el || p.el.contains(el) || el.contains(p.el)) continue;
+      if (twin && (p.el === twin || twin.contains(p.el))) continue;
       if (p.fill && sameColor(p.fill, found)) continue;
       const b = p.rect;
       const across = Math.min(r.right, b.right) - Math.max(r.left, b.left);
       const down = Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top);
       if (across > 0.5 && down > 0.5) {
-        if (across * down > C.touch) return null;
+        if (p.media && Math.min(t.right, b.right) - Math.max(t.left, b.left) > 0.5 &&
+          Math.min(t.bottom, b.bottom) - Math.max(t.top, b.top) > 0.5) return null;
+        if (p.media || across * down > C.touch) {
+          ink = true;
+          continue;
+        }
         // Just touching a corner (a crop mark's box): the paper keeps to the text box there
         if (b.top < r.top) pads[0] = need[0];
         if (b.right > r.right) pads[1] = need[1];
@@ -2119,13 +2410,21 @@ function initTextPrint() {
         else if (b.right <= r.left) limit(3, r.left - b.right);
       }
     }
+    if (ink) return bare(el) ? { ink } : null;
     return { found, pads };
+  };
+
+  // Covered the way fit found, with the copy that prints with it
+  const coverAs = (el, f) => {
+    if (!TextPrint.cover(el, f.ink ? { ink: true } : { pads: f.pads, found: f.found })) return false;
+    TextPrint.pair(el, textPrintTwins.get(el));
+    return true;
   };
 
   const covered = texts.filter((el) => {
     if (clipped(el)) return false;
     const f = fit(el);
-    return !!(f && TextPrint.cover(el, f.pads, f.found));
+    return !!(f && coverAs(el, f));
   });
   if (!covered.length) return;
 
@@ -2171,7 +2470,7 @@ function initTextPrint() {
     found.forEach((el) => {
       if (TextPrint.has(el) || clipped(el)) return;
       const f = fit(el);
-      if (f && TextPrint.cover(el, f.pads, f.found)) io.observe(el);
+      if (f && coverAs(el, f)) io.observe(el);
     });
   });
 
@@ -5550,6 +5849,13 @@ function initHomeTitle() {
   ghost.append(copy);
   hero.prepend(ghost);
 
+  // The copy prints with the statement, line by line (TEXT PRINT)
+  textPrintTwins.set(title, copy);
+  const backs = copy.querySelectorAll(".hd__tline");
+  title.querySelectorAll(".hd__tline").forEach((line, i) => {
+    if (backs[i]) textPrintTwins.set(line, backs[i]);
+  });
+
   onPageLeave(() => ghost.remove());
 }
 
@@ -5557,9 +5863,8 @@ function initHomeTitle() {
 // HOME: MY METHOD WINDOW ([data-home-method])
 // -----------------------------------------
 // The "My method" folder ([data-home-method-open]) opens a window over the blurred page:
-// the veil fades in, the window grows down from its title bar with its frame whole (a clip
-// would cut the bottom border off), the text's lines rise out of masks. Close, Escape or a
-// click anywhere but the text closes it.
+// the veil fades in, the window (with Close above it) grows from its middle, evenly, and its
+// texts print in dots (TEXT PRINT). Close, Escape or a click anywhere but the text closes it.
 // Designer DOM, after section.hd inside the container:
 //   .hd__method[data-home-method][role=dialog][aria-modal][aria-labelledby]
 //     .hd__method-veil · .hd__method-box > .hd__method-actions (Close
@@ -5568,24 +5873,14 @@ function initHomeTitle() {
 // while it is open; focus goes to Close and back to the folder.
 
 const HOME_METHOD = {
-  // The curve of the window and of the lines (cubic-bezier)
-  curve: "0.38, 0.005, 0.215, 1",
   veil: { duration: 0.8, ease: "power2.out" },
-  win: { at: 0.1, y: 24, duration: 0.8 },
-  actions: { at: 0.22, y: 12, duration: 0.8, ease: "power3.out" },
-  // from: below the mask's room for descenders (0.14em, about 12% of a line), so no tip shows
-  lines: { at: 0.45, from: 118, duration: textTime(0.6), stagger: textTime(0.06) },
-  close: { y: 10, duration: 0.5, veilAt: 0.08, veilDuration: 0.6, ease: "power2.inOut" },
+  // The window and Close: from 0.9 of their size to full, the same on both axes
+  win: { from: 0.9, duration: 0.6, ease: "expo.out", fade: 0.25 },
+  // Its texts print in reading order as it lands
+  print: { at: 0.15, stagger: textTime(0.05) },
+  close: { to: 0.95, duration: 0.3, ease: "power2.in", veilAt: 0.08, veilDuration: 0.6,
+    veilEase: "power2.inOut" },
 };
-
-// HOME_METHOD.curve as a GSAP ease (CustomEase), made once; a close stock ease without the plugin
-let homeMethodEase = null;
-function getHomeMethodEase() {
-  if (homeMethodEase) return homeMethodEase;
-  if (typeof CustomEase === "undefined") return (homeMethodEase = "power3.out");
-  gsap.registerPlugin(CustomEase);
-  return (homeMethodEase = CustomEase.create("homeMethod", HOME_METHOD.curve));
-}
 
 function initHomeMethod() {
   const root = nextPage.querySelector("[data-home-method]");
@@ -5599,8 +5894,6 @@ function initHomeMethod() {
   const box = root.querySelector(".hd__method-box");
   const actions = root.querySelector(".hd__method-actions");
   const win = root.querySelector(".hd__method-win");
-  const bar = win?.querySelector(".pf__win-bar");
-  const paras = [...root.querySelectorAll(".hd__method-text p")];
   const closeBtn = root.querySelector(".hd__method-btn[data-home-method-close]");
   // Everything else on the page: out of reach while the window is open
   const rest = [...root.parentElement.children].filter((el) => el !== root);
@@ -5608,7 +5901,7 @@ function initHomeMethod() {
   let isOpen = false;
   let opener = null;
   let tl = null;
-  let split = null;
+  let io = null; // texts below the fold of a short screen print when scrolled to
 
   gsap.set(parts, { autoAlpha: 0 });
   // No "#my-method" in the address: Webflow's anchor handler would add a history entry, so
@@ -5623,14 +5916,41 @@ function initHomeMethod() {
   // While open the page behind stays put (a swipe on the veil would scroll it)
   const lockPage = (on) => { document.documentElement.style.overflow = on ? "hidden" : ""; };
 
-  // The lines exist only while they rise: once in, the paragraphs are whole again (a resize
-  // can't strand stale lines, and the text selects as usual)
-  const unsplit = () => {
-    split?.revert();
-    split = null;
+  // Its texts, in reading order: Close and the hint, the window's title, the paragraphs. On the
+  // window and on Close's black they print from their paper; the hint, over the veil (blurred
+  // page under it), from its ink
+  const texts = () => {
+    const out = [];
+    const walk = (el) => {
+      for (const child of el.children) {
+        if (child.matches("canvas")) continue;
+        if (isTextLeaf(child)) out.push(child);
+        else walk(child);
+      }
+    };
+    if (box) walk(box);
+    return out;
   };
-  // The window and its box back to their own layout
-  const settle = () => gsap.set([win, box], { clearProps: "height,overflow,minHeight" });
+  const stopPrint = () => {
+    io?.disconnect();
+    io = null;
+    TextPrint.drop(root);
+  };
+  // One text at its own moment (each sets its print up in its own frame). Below the fold of
+  // a short screen: when scrolled to. Shown already (pointed at, focused): stays as it is
+  const printOne = (el) => {
+    if (!TextPrint.has(el)) return;
+    io ||= new IntersectionObserver((entries) => entries.forEach((e) => {
+      if (!e.isIntersecting) return;
+      io.unobserve(e.target);
+      TextPrint.play(e.target);
+    }), { threshold: TEXT_PRINT.threshold });
+    // In view as much as a scrolled-to text needs: now. Otherwise when scrolled to
+    const r = el.getBoundingClientRect();
+    const seen = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    if (seen >= r.height * TEXT_PRINT.threshold) TextPrint.play(el);
+    else io.observe(el);
+  };
 
   const setOpen = (open) => {
     isOpen = open;
@@ -5645,45 +5965,24 @@ function initHomeMethod() {
     if (isOpen) return;
     opener = from || null;
     tl?.kill();
+    stopPrint(); // what a quick reopen left covered
     setOpen(true);
-    unsplit();
-    settle();
+    gsap.set([actions, win], { autoAlpha: 1 });
     if (reducedMotion) {
-      gsap.set(parts, { autoAlpha: 1, y: 0 });
+      gsap.set(veil, { autoAlpha: 1 });
+      gsap.set(box, { clearProps: "opacity,transform" });
     } else {
-      const ease = getHomeMethodEase();
-      // Measured while the overlay is still hidden (it keeps its layout): the box keeps its
-      // full height so the centred window doesn't drift up as it grows, and the window
-      // starts as its title bar inside a whole frame
-      const cs = getComputedStyle(win);
-      const shut = (bar?.offsetHeight || 0) + parseFloat(cs.borderTopWidth) +
-        parseFloat(cs.borderBottomWidth);
-      // (with its unit: GSAP skips a bare number for min-height)
-      gsap.set(box, { minHeight: `${box.offsetHeight}px` });
-      // Each line in its own mask, with room below for the descenders
-      split = SplitText.create(paras, { type: "lines", mask: "lines" });
-      gsap.set(split.masks, { paddingBottom: "0.14em", marginBottom: "-0.14em" });
-      tl = gsap.timeline({ onComplete: () => { unsplit(); settle(); } })
+      // Every text waits under its paper from the first frame
+      const list = texts().filter((el) => TextPrint.cover(el,
+        { ink: !el.closest(".pf__win, .hd__method-btn") }));
+      tl = gsap.timeline({ onComplete: () => gsap.set(box, { clearProps: "transform" }) })
         .fromTo(veil, { autoAlpha: 0 }, { autoAlpha: 1, ...C.veil }, 0)
-        .fromTo(win, { autoAlpha: 1, y: C.win.y, height: shut, overflow: "hidden" }, {
-          y: 0,
-          height: "auto",
-          duration: C.win.duration,
-          ease,
-        }, C.win.at)
-        // Visible from the start (only transparent): Close takes the focus at once
-        .fromTo(actions, { opacity: 0, visibility: "inherit", y: C.actions.y }, {
-          opacity: 1,
-          y: 0,
-          duration: C.actions.duration,
-          ease: C.actions.ease,
-        }, C.actions.at)
-        .fromTo(split.lines, { yPercent: C.lines.from }, {
-          yPercent: 0,
-          duration: C.lines.duration,
-          ease,
-          stagger: C.lines.stagger,
-        }, C.lines.at);
+        .fromTo(box, { scale: C.win.from }, { scale: 1, duration: C.win.duration,
+          ease: C.win.ease }, 0)
+        // Only transparent (visibility stays): Close takes the focus at once
+        .fromTo(box, { opacity: 0 }, { opacity: 1, duration: C.win.fade, ease: "none" }, 0);
+      // On the timeline: a close or a reopen kills the prints still to come
+      list.forEach((el, i) => tl.call(() => printOne(el), null, C.print.at + i * C.print.stagger));
     }
     // A tap focuses the window itself: WebKit would ring Close. Keyboard and mouse: Close
     const focusTo = viaKeyboard || !touch ? closeBtn : box || closeBtn;
@@ -5695,9 +5994,9 @@ function initHomeMethod() {
     tl?.kill();
     const done = () => {
       root.classList.remove("is-open");
-      unsplit();
-      settle();
-      gsap.set([win, actions], { clearProps: "transform" });
+      stopPrint();
+      gsap.set([actions, win], { autoAlpha: 0 });
+      gsap.set(box, { clearProps: "opacity,transform" });
     };
     // The page comes back first, so focus can return to the folder
     rest.forEach((el) => { el.inert = false; });
@@ -5710,9 +6009,9 @@ function initHomeMethod() {
       done();
     } else {
       tl = gsap.timeline({ onComplete: done })
-        .to([actions, win], { autoAlpha: 0, y: C.close.y, duration: C.close.duration,
+        .to(box, { opacity: 0, scale: C.close.to, duration: C.close.duration,
           ease: C.close.ease }, 0)
-        .to(veil, { autoAlpha: 0, duration: C.close.veilDuration, ease: C.close.ease },
+        .to(veil, { autoAlpha: 0, duration: C.close.veilDuration, ease: C.close.veilEase },
           C.close.veilAt);
     }
     // Keyboard or mouse: focus back on the folder. A tap: nowhere (WebKit would ring it)
@@ -5755,10 +6054,10 @@ function initHomeMethod() {
   onPageLeave(() => {
     controller.abort();
     tl?.kill();
-    unsplit();
+    stopPrint();
     rest.forEach((el) => { el.inert = false; });
     lockPage(false);
-    gsap.set([...parts, box, ...paras].filter(Boolean), { clearProps: "all" });
+    gsap.set([...parts, box].filter(Boolean), { clearProps: "all" });
     root.classList.remove("is-open");
     root.setAttribute("aria-hidden", "true");
   });
@@ -5862,6 +6161,8 @@ function initPrintMarks() {
         return r.width > 0 && touches(a, r, gap / 2);
       });
       ticket.toggleAttribute("data-tight", blocked);
+      // Stepped out: its texts don't print (shown as they are, hidden with it)
+      if (blocked) TextPrint.drop(ticket);
     };
     const gap = 24; // px the ticket keeps from the statement
     const minVw = 3.8; // the statement never goes below its old size (vw)
@@ -5894,8 +6195,10 @@ function initPrintMarks() {
       }
       const clear = !hanging || a.bottom + gap <= b.top || a.top >= b.bottom + gap ||
         a.right <= b.left || a.left >= b.right;
-      if (native) ticket.toggleAttribute("data-tight", !clear);
-      else home.toggleAttribute("data-pm-tight-ticket", !clear);
+      if (native) {
+        ticket.toggleAttribute("data-tight", !clear);
+        if (!clear) TextPrint.drop(ticket); // stepped out: its texts don't print
+      } else home.toggleAttribute("data-pm-tight-ticket", !clear);
     };
 
     const place = () => {

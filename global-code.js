@@ -230,6 +230,7 @@ function initBeforeEnterFunctions(next) {
   if (has('[data-lab]')) run(initLab); // /lab: WebGL, the sheet waits for its first cluster
   if (has('.pm[data-decor]')) run(initPrintMarks); // after the works preview: it sets data-active
   if (has('[data-plate]')) run(initHomePlates); // after the marks: they size the statement
+  if (has(TEXT_PRINT.scope)) run(initTextPrint); // last: every text is in place
 }
 
 function initAfterEnterFunctions(next) {
@@ -1361,7 +1362,8 @@ const PAGE_INTRO = {
 
 // Never faded as a whole: the sheet and the overlays, and the texts with their own entry
 // reveal (those start at a random slot through revealOnEntry instead)
-const INTRO_SKIP = ".preloader, .crt-overlay, [data-intro-skip], [data-split='heading']";
+const INTRO_SKIP = ".preloader, .crt-overlay, [data-intro-skip], [data-split='heading'], " +
+  "[data-text-print]"; // texts under their paper print instead (TEXT PRINT)
 
 // Shown in one piece: links and buttons (cards, window keys) and media
 const INTRO_UNIT = /^(A|BUTTON|IMG|PICTURE|VIDEO|CANVAS|IFRAME|svg|INPUT|TEXTAREA|SELECT)$/;
@@ -1459,6 +1461,7 @@ function isTextLeaf(el) {
     if (node.nodeType === 3) {
       if (node.textContent.trim()) hasText = true;
     } else if (node.nodeType === 1 && node.tagName !== "BR" &&
+      !node.hasAttribute("data-text-print") && // its paper (TEXT PRINT)
       !getComputedStyle(node).display.startsWith("inline")) {
       return false;
     }
@@ -1690,6 +1693,314 @@ function runPageIntro(next) {
   Promise.all([new Promise((resolve) => whenTextFontsReady(resolve)), ...holds])
     .then(() => requestAnimationFrame(() => requestAnimationFrame(start)));
   gsap.delayedCall(C.readyWait, start);
+}
+
+// -----------------------------------------
+// TEXT PRINT (texts print in dots, with the cloud of the photos)
+// -----------------------------------------
+
+// A text waits under its paper: a canvas over it, filled with the flat colour it sits on.
+// When the text is shown the paper opens with the cloud of the photo prints (the same field:
+// rank-equalised fbm and its turbulence) in the 8×8 Bayer order, one device pixel per dot as
+// in the photos' dither: the text shows through sparse dots first, then solid. Texts and photos
+// read as one print. Only on flat paper: over an image or a see-through fill, or when the text
+// colour is too close to the paper found (a fill painted by a sibling or a pseudo-element),
+// the text is left as it was
+const TEXT_PRINT = {
+  scope: "[data-pp]", // pages whose texts print (first test: the project page)
+  // Never printed: the print marks, the window bars and status, the sheet, overlays, texts
+  // with their own reveal, decoration
+  skip: ".preloader, .crt-overlay, [data-split='heading'], .pm, .pf__win-bar, .pp__status, " +
+    "[aria-hidden='true'], script, style, template",
+  duration: 0.5, // s, one text from its first dots to clean (divided by TEXT_SPEED)
+  feature: 120, // CSS px, size of the cloud's blobs
+  fieldCell: 4, // CSS px per texel of the cloud's shape
+  turbulence: 50, // CSS px, period of the turbulence
+  ramp: 0.32, // share of the cloud's travel a spot takes from its first dot to solid
+  boil: 0.12, // turbulence strength, as in the photos' cloud
+  pad: 0.2, // em of paper around the text box (ascenders, descenders, overhangs)
+  minContrast: 0.18, // luminance gap between the text and the paper found, below it: no print
+  bandJitter: 0.15, // s, random start after the page transition's band uncovers a text
+  threshold: 0.5, // share of a text in view before it prints (scrolled into view)
+  caption: 0.45, // share of its photo's print before a caption starts
+};
+
+const TextPrint = (() => {
+  const C = TEXT_PRINT;
+  const covers = new Map(); // el -> its cover
+  const active = new Set();
+  let ticking = false;
+
+  const rgba = (c) => {
+    const m = c && c.match(/[\d.]+/g);
+    if (!m || m.length < 3) return null;
+    return [+m[0], +m[1], +m[2], m.length > 3 ? +m[3] : 1];
+  };
+  const luma = (c) => (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+
+  // The flat fill under el, or null when an image or a see-through fill decides what is there
+  function paperOf(el) {
+    for (let p = el; p; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.backgroundImage !== "none") return null;
+      const c = rgba(s.backgroundColor);
+      if (!c || c[3] === 0) continue;
+      return c[3] < 1 ? null : c;
+    }
+    return [255, 255, 255, 1];
+  }
+
+  function paperFor(el, s) {
+    if (s.display.startsWith("inline") && el.getClientRects().length !== 1) return null;
+    const paper = paperOf(el);
+    const ink = rgba(s.color);
+    if (!paper || !ink) return null;
+    const seen = [0, 1, 2].map((i) => ink[i] * ink[3] + paper[i] * (1 - ink[3]));
+    return Math.abs(luma(seen) - luma(paper)) < C.minContrast ? null : paper;
+  }
+
+  // Hides el under its paper (closed until play). null when el can't print
+  function cover(el) {
+    if (covers.has(el)) return covers.get(el);
+    if (reducedMotion || !el.isConnected) return null;
+    const s = getComputedStyle(el);
+    const paper = paperFor(el, s);
+    if (!paper) return null;
+
+    const pad = Math.max(2, Math.ceil(parseFloat(s.fontSize) * C.pad));
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 0; // no bitmap until it prints: the CSS fill is the paper
+    canvas.setAttribute("aria-hidden", "true");
+    canvas.setAttribute("data-text-print", "");
+    canvas.style.cssText = `position:absolute;left:${-pad}px;top:${-pad}px;` +
+      `width:calc(100% + ${2 * pad}px);height:calc(100% + ${2 * pad}px);margin:0;padding:0;` +
+      "border:0;max-width:none;display:block;pointer-events:none;image-rendering:pixelated;" +
+      `background:rgb(${paper[0]},${paper[1]},${paper[2]})`;
+    const it = { el, canvas, pad, paper, position: el.style.position, state: "covered" };
+    if (s.position === "static") el.style.position = "relative";
+    el.setAttribute("data-text-print", "");
+    el.append(canvas);
+    covers.set(el, it);
+    return it;
+  }
+
+  // The cloud over a cols × rows grid of dots (k dots per CSS px): when each dot opens is
+  // a + s * progress (s: the turbulence moving it while the cloud passes)
+  function cloud(w, h, k, cols, rows) {
+    const fc = C.fieldCell;
+    const fw = Math.ceil(w / fc) + 2;
+    const fh = Math.ceil(h / fc) + 2;
+    const n = fw * fh;
+    const { noise, fbm } = createNoise(Math.random() * 100);
+    const raw = new Float32Array(n);
+    const tg = new Float32Array(n);
+    const tb = new Float32Array(n);
+    const f = fc / C.feature;
+    const t = fc / C.turbulence;
+    for (let y = 0, i = 0; y < fh; y++) {
+      for (let x = 0; x < fw; x++, i++) {
+        raw[i] = fbm(x * f, y * f);
+        tg[i] = noise(x * t, y * t);
+        tb[i] = noise(x * t + 40, y * t + 40);
+      }
+    }
+    // Equalised, as in the photos: every area gets its own moment
+    const rank = new Float32Array(n);
+    Array.from(raw.keys()).sort((p, q) => raw[p] - raw[q])
+      .forEach((cell, r) => { rank[cell] = r / Math.max(1, n - 1); });
+
+    const a = new Float32Array(cols * rows);
+    const sl = new Float32Array(cols * rows);
+    const lerp = (arr, j, wx, wy) => {
+      const top = arr[j] + (arr[j + 1] - arr[j]) * wx;
+      const bottom = arr[j + fw] + (arr[j + fw + 1] - arr[j + fw]) * wx;
+      return top + (bottom - top) * wy;
+    };
+    for (let y = 0, i = 0; y < rows; y++) {
+      const fy = (y + 0.5) / k / fc;
+      const y0 = fy | 0;
+      const wy = fy - y0;
+      for (let x = 0; x < cols; x++, i++) {
+        const fx = (x + 0.5) / k / fc;
+        const x0 = fx | 0;
+        const j = y0 * fw + x0;
+        const wx = fx - x0;
+        const g = lerp(tg, j, wx, wy);
+        a[i] = lerp(rank, j, wx, wy) + (g - 0.5) * C.boil;
+        sl[i] = (lerp(tb, j, wx, wy) - g) * C.boil;
+      }
+    }
+    return { a, sl };
+  }
+
+  // The cloud's front runs from before the first dot to past the last one
+  const START = -C.boil / 2;
+  const END = 1 + C.boil / 2 + C.ramp;
+
+  function draw(it, p) {
+    const front = START + (END - START) * p;
+    const inv = 1 / C.ramp;
+    const { a, sl, px, cols, rows, ink } = it;
+    for (let y = 0, i = 0; y < rows; y++) {
+      const row = (y & 7) << 3;
+      for (let x = 0; x < cols; x++, i++) {
+        px[i] = (front - a[i] - sl[i] * p) * inv > BAYER8[row | (x & 7)] ? 0 : ink;
+      }
+    }
+    it.ctx.putImageData(it.img, 0, 0);
+  }
+
+  function release(it) {
+    active.delete(it);
+    if (covers.get(it.el) === it) covers.delete(it.el);
+    it.canvas.remove();
+    it.canvas.width = it.canvas.height = 0; // iOS caps the memory all canvases may hold
+    it.el.removeAttribute("data-text-print");
+    it.el.style.position = it.position;
+    it.state = "done";
+    it.a = it.sl = it.img = it.px = it.ctx = null;
+  }
+
+  function tick() {
+    const now = performance.now();
+    for (const it of active) {
+      if (!it.el.isConnected || !it.canvas.isConnected) {
+        release(it);
+        continue;
+      }
+      const p = (now - it.t0) / it.dur;
+      if (p >= 1) release(it);
+      else if (p >= 0) draw(it, p);
+    }
+    if (!active.size) {
+      gsap.ticker.remove(tick);
+      ticking = false;
+    }
+  }
+
+  // Prints el (covered first if it wasn't) after delay seconds. False when it can't print
+  function play(el, delay = 0) {
+    const it = covers.get(el) || cover(el);
+    if (!it) return false;
+    if (it.state !== "covered") return true;
+    if (!it.canvas.isConnected) { // a script rewrote the text: the cover went with it
+      release(it);
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) {
+      release(it);
+      return false;
+    }
+    const k = Math.min(window.devicePixelRatio || 1, 2);
+    const w = r.width + 2 * it.pad;
+    const h = r.height + 2 * it.pad;
+    const cols = Math.max(1, Math.round(w * k));
+    const rows = Math.max(1, Math.round(h * k));
+    Object.assign(it, cloud(w, h, k, cols, rows));
+
+    it.canvas.width = cols;
+    it.canvas.height = rows;
+    it.ctx = it.canvas.getContext("2d");
+    it.img = it.ctx.createImageData(cols, rows);
+    it.px = new Uint32Array(it.img.data.buffer);
+    // The paper as one 32-bit pixel (little-endian RGBA)
+    it.ink = ((255 << 24) | (it.paper[2] << 16) | (it.paper[1] << 8) | it.paper[0]) >>> 0;
+    it.px.fill(it.ink);
+    it.ctx.putImageData(it.img, 0, 0);
+    it.canvas.style.background = "none";
+    Object.assign(it, { cols, rows, state: "printing" });
+    it.t0 = performance.now() + Math.max(0, delay) * 1000;
+    it.dur = textTime(C.duration) * 1000;
+    active.add(it);
+    if (!ticking) {
+      ticking = true;
+      gsap.ticker.add(tick);
+    }
+    return true;
+  }
+
+  // Drops every cover of a page that is leaving
+  function drop(page) {
+    covers.forEach((it) => page.contains(it.el) && release(it));
+  }
+
+  return { cover, play, drop, has: (el) => covers.has(el) };
+})();
+
+// Every text of the page waits under its paper, then prints: at its slot in the hard-load
+// intro, as the transition's band uncovers it, or when it is scrolled into view. A caption
+// prints with its photo
+function initTextPrint() {
+  const page = nextPage;
+  if (reducedMotion) return;
+  const C = TEXT_PRINT;
+
+  const texts = [];
+  const walk = (el) => {
+    for (const child of el.children) {
+      if (child.matches(C.skip)) continue;
+      const s = getComputedStyle(child);
+      if (s.display === "none" || s.visibility === "hidden") continue;
+      // Opacity driven by another script: leave it alone
+      if (child.style.opacity !== "" || child.style.visibility !== "") continue;
+      if (isTextLeaf(child)) texts.push(child);
+      else walk(child);
+    }
+  };
+  walk(page);
+
+  // A text a box keeps (partly) out of sight without scrolling (a hover copy waiting outside
+  // a button, a marquee) would never be seen enough to print: it stays as it is
+  const clipped = (el) => {
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    for (let p = el.parentElement; p && p !== page.parentElement; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (!/hidden|clip/.test(s.overflowX + s.overflowY)) continue;
+      const b = p.getBoundingClientRect();
+      const w = Math.min(r.right, b.right) - Math.max(r.left, b.left);
+      const h = Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top);
+      if (w <= 0 || h <= 0 || w * h < 0.9 * area) return true;
+    }
+    return false;
+  };
+  const covered = texts.filter((el) => !clipped(el) && TextPrint.cover(el));
+  if (!covered.length) return;
+
+  // When each photo starts printing (its box's pp:printed)
+  page.querySelectorAll(".pp__media").forEach((box) => {
+    box.addEventListener("pp:printed", (e) => {
+      box._printAt = performance.now() + (e.detail?.delay || 0);
+    });
+  });
+  const withPhoto = (el, box) => {
+    if (box._printAt == null) {
+      box.addEventListener("pp:printed", () => withPhoto(el, box), { once: true });
+      return;
+    }
+    const at = box._printAt + PP.print * C.caption;
+    TextPrint.play(el, Math.max(0, at - performance.now()) / 1000);
+  };
+
+  const show = (el) => {
+    const box = el.closest(".pp__fig")?.querySelector(".pp__media");
+    if (box) return withPhoto(el, box);
+    const band = Dither.willUncover(el);
+    revealOnEntry(el, () => TextPrint.play(el, band ? Math.random() * C.bandJitter : 0), page);
+  };
+
+  const io = new IntersectionObserver((entries) => entries.forEach((e) => {
+    if (!e.isIntersecting) return;
+    io.unobserve(e.target);
+    show(e.target);
+  }), { threshold: C.threshold });
+  covered.forEach((el) => io.observe(el));
+
+  onPageLeave(() => {
+    io.disconnect();
+    TextPrint.drop(page);
+  });
 }
 
 // Every template carries its own .preloader inside the container: the copy that

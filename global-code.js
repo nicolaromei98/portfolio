@@ -6773,6 +6773,14 @@ function ppReadProject(page) {
     media = entries.map((entry) => (typeof entry === "string" ?
       (isVideoUrl(entry) ? { video: entry } : { src: entry }) :
       { src: entry?.image || "", video: entry?.video || "" }));
+    // img4-img7: hidden images bound in the template ([data-pp-img], the embed lists img1-3)
+    const seen = new Set(media.map((m) => m.src));
+    data?.querySelectorAll("img[data-pp-img]").forEach((img) => {
+      const src = img.getAttribute("src") || "";
+      if (!src || img.classList.contains("w-dyn-bind-empty") || seen.has(src)) return;
+      seen.add(src);
+      media.push({ src });
+    });
   }
   media = media
     .map((m) => ({ ...m, src: m.src && !WEBFLOW_PLACEHOLDER.test(m.src) ? m.src : "" }))

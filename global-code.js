@@ -243,7 +243,7 @@ function initAfterEnterFunctions(next) {
   if (has('.copy-email-button')) run(initCopyPromptClipboard);
   if (has('[data-home-header]')) run(initHomeHeader);
   if (has('[data-home-method]')) run(initHomeMethod);
-  if (has('[data-home-title]')) run(initHomeMeasure); // hovering a letter measures it
+  if (has('[data-home-title]')) run(initHomeLetterDither); // letters near the pointer dither
 }
 
 // Every registered animation runs on its own: if one throws, the others still start
@@ -5861,142 +5861,105 @@ function initHomeTitle() {
 }
 
 // -----------------------------------------
-// HOME: STATEMENT REDLINES ([data-home-title])
+// HOME: STATEMENT LETTERS IN DITHER ([data-home-title])
 // -----------------------------------------
-// Desktop pointer only. Hovering a letter of the statement measures it like a type spec: its
-// row's cap-height and baseline guides draw out from it until they meet the next thing on the
-// sheet, its advance box gets two hairlines with end ticks, its ink width a red dimension line,
-// and Geist Mono labels give the values (ADV and CAP in font units, W and H in px). One letter
-// at a time: the previous one retracts. The values come from the face itself (canvas
-// measureText at C.units px reads font units) and the positions from the text (one Range per
-// letter), so the Designer can change the words. Drawn on a 2D canvas plus a label layer over
-// the hero, only while something moves.
+// Desktop pointer only. Letters near the pointer turn into the dither of the Works preview's
+// image changes: the same cloud (rank-equalised fbm and its turbulence, as the text print)
+// sweeps the letter, its edge thinned with a transposed Bayer, and where it has passed the
+// whole letter is a 1-bit ordered dither (8×8 Bayer) of its ink. The dither's tone follows the
+// pointer: lighter (more paper) around it, darker a radius away, so the pattern moves with
+// every move. The reach grows with the pointer's speed; away from the pointer the letters
+// turn back to ink one after the other, the cloud running backwards. The grey words get
+// darker dots instead (paper holes would not show on them). Drawn on a 2D canvas over the
+// hero, at dot resolution (one small image per letter, scaled up square), only while
+// something changes.
 
-const HOME_MEASURE = {
-  red: "#e4492a",
-  grey: "rgba(28, 28, 26, 0.42)", // the letter's own metrics
-  guide: "rgba(28, 28, 26, 0.26)", // the row's guides
-  label: "rgba(28, 28, 26, 0.58)",
-  units: 2000, // Ease Geometric B units per em: measureText at this size returns font units
-  inkScale: 0.25, // the glyphs are drawn at this much of C.units to find their ink box
-  overshoot: 25, // units past the cap or the baseline that get dashed overshoot guides
-  tauIn: 0.042, // s, the marks draw out (about 200 ms, expo-like)
-  tauOut: 0.026, // s, and retract faster
-  edge: 14, // px the guides keep from the sheet's sides (its crop marks)
-  clear: 16, // px a guide stops short of the next element on its row
-  reach: 0.06, // em past a row's first and last letter that still picks them
-  letters: 5, // letter marks that can retract at once
-  rows: 3, // row guides that can retract at once
-  dim: 0.07, // how far the other letters step back while one is measured
+const HOME_LETTER_DITHER = {
+  dotsPerEm: 80, // dither dots per em at most (whole device px: about 1.4 CSS px here)
+  feature: 50, // CSS px, size of the cloud's blobs
+  fieldCell: 4, // CSS px per texel of the cloud's shape
+  turbulence: 30, // CSS px, period of the turbulence
+  boil: 0.12, // turbulence strength, as the text print
+  ramp: 0.32, // share of the cloud's travel a spot takes from its first dot to the full dither
+  inTime: 0.3, // s, a letter from ink to dither
+  outTime: 0.4, // s, back to ink
+  near: 0.3, // ink share of the dither at the pointer
+  far: 0.8, // ink share a radius away and beyond
+  radius: 0.75, // em, from the pointer to the far tone
+  mute: [0.5, 0.12], // dot share on the grey words: at the pointer, a radius away
+  muteInk: 0.45, // opacity of those dots
+  reach: 0.35, // em from the pointer to a letter that turns, at rest
+  reachFast: 0.9, // em at full speed
+  fast: 10, // em/s that counts as full speed
+  release: 0.2, // em more before a letter turns back (no flicker on the edge)
+  backStep: 0.02, // s between letters turning back
+  backMax: 0.3, // s, the last letter starts turning back by then
 };
 
-function initHomeMeasure() {
+function initHomeLetterDither() {
   if (!window.matchMedia("(hover: hover) and (pointer: fine)").matches) return;
   const title = nextPage.querySelector("[data-home-title]");
   const hero = title.closest("[data-home-hero]") || title.parentElement;
-  if (hero.querySelector(":scope > .hd__measure")) return;
-  const C = HOME_MEASURE;
+  if (hero.querySelector(":scope > .hd__dither")) return;
+  const C = HOME_LETTER_DITHER;
   const controller = new AbortController();
   const { signal } = controller;
+  const reduce = rmMQ.matches;
 
-  const layer = document.createElement("div");
-  layer.className = "hd__measure";
-  layer.setAttribute("aria-hidden", "true");
-  layer.setAttribute("data-intro-skip", "");
-  Object.assign(layer.style, {
-    position: "absolute", inset: "0", zIndex: "2", pointerEvents: "none", overflow: "hidden",
-    font: '400 10px/1 "Geist Mono", ui-monospace, monospace', letterSpacing: "0.06em",
-    textTransform: "uppercase", color: C.label,
-  });
-  const style = document.createElement("style");
-  style.textContent = `.hd__measure b{font-weight:400;color:#1c1c1a}` +
-    `.hd__measure .is--red,.hd__measure .is--red b{color:${C.red}}`;
   const cv = document.createElement("canvas");
-  Object.assign(cv.style, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%" });
-  layer.append(style, cv);
-  hero.appendChild(layer);
+  cv.className = "hd__dither";
+  cv.setAttribute("aria-hidden", "true");
+  cv.setAttribute("data-intro-skip", "");
+  // Pixelated: above a pixel ratio of 2 (browser zoom) the canvas is scaled up, dots stay square
+  Object.assign(cv.style, { position: "absolute", left: "0", top: "0", width: "100%",
+    height: "100%", zIndex: "2", pointerEvents: "none", imageRendering: "pixelated" });
+  hero.appendChild(cv);
   const ctx = cv.getContext("2d");
+  const scratch = document.createElement("canvas").getContext("2d");
 
-  const label = (red) => {
-    const el = document.createElement("div");
-    if (red) el.className = "is--red";
-    el.style.cssText = "position:absolute;left:0;top:0;white-space:nowrap;opacity:0;will-change:transform,opacity";
-    layer.appendChild(el);
-    return el;
-  };
-  const slots = Array.from({ length: C.letters }, () =>
-    ({ id: -1, p: 0, target: 0, op: -1, adv: label(false), wl: label(true) }));
-  const rowMarks = Array.from({ length: C.rows }, () =>
-    ({ row: -1, p: 0, target: 0, op: -1, ox: 0, cap: label(false), base: label(false), hl: label(false) }));
-
-  // Font units of each character, read from the title's own face. The advance and the ascent
-  // come from measureText at C.units px; the ink box from the glyph itself, drawn at C.inkScale
-  // of that and scanned (engines disagree on actualBoundingBox: WebKit gives the advance).
-  // Kept only once the face is in (a fallback's numbers would stay otherwise)
-  const mctx = document.createElement("canvas").getContext("2d");
-  const ink = document.createElement("canvas");
-  const ictx = ink.getContext("2d", { willReadFrequently: true });
-  const unitsOf = new Map();
-  const metrics = (ch) => {
-    if (unitsOf.has(ch)) return unitsOf.get(ch);
-    const s = getComputedStyle(title);
-    mctx.font = `${s.fontWeight} ${C.units}px ${s.fontFamily}`;
-    const t = mctx.measureText(ch);
-    const asc = t.fontBoundingBoxAscent || C.units * 0.94;
-    const desc = t.fontBoundingBoxDescent || C.units * 0.21;
-    const k = C.inkScale, pad = 8;
-    const bx = pad + Math.ceil(t.width * k * 0.25), by = pad + Math.ceil(asc * k);
-    const w = (ink.width = bx + Math.ceil(t.width * k * 1.25) + pad);
-    const h = (ink.height = by + Math.ceil(desc * k) + pad);
-    ictx.font = `${s.fontWeight} ${C.units * k}px ${s.fontFamily}`;
-    ictx.fillStyle = "#000";
-    ictx.fillText(ch, bx, by);
-    const d = ictx.getImageData(0, 0, w, h).data;
-    // Each column's and row's densest pixel: the outermost ones place the edges within a pixel
-    const col = new Uint8Array(w), row = new Uint8Array(h);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const a = d[(y * w + x) * 4 + 3];
-        if (a > col[x]) col[x] = a;
-        if (a > row[y]) row[y] = a;
-      }
-    }
-    const first = (v) => v.findIndex((a) => a > 8);
-    const last = (v) => v.length - 1 - [...v].reverse().findIndex((a) => a > 8);
-    const L = first(col), R = last(col), T = first(row), B = last(row);
-    const m = L < 0 ? { adv: t.width, x0: 0, x1: t.width, y0: 0, y1: 0, asc } : {
-      adv: t.width, asc,
-      x0: (L + 1 - col[L] / 255 - bx) / k, x1: (R + col[R] / 255 - bx) / k,
-      y1: (by - (T + 1 - row[T] / 255)) / k, y0: (by - (B + row[B] / 255)) / k,
-    };
-    if (document.fonts?.check(`${s.fontWeight} 10px ${s.fontFamily}`) !== false) unitsOf.set(ch, m);
-    return m;
-  };
-  const pad4 = (n) => String(Math.round(Math.abs(n))).padStart(4, "0");
+  const rgbOf = (c) => (c.match(/[\d.]+/g) || []).map(Number);
+  // One RGBA pixel as a 32-bit value (little-endian, as ImageData's bytes read through it)
+  const pixel = (r, g, b, a) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+  const START = -C.boil / 2;
+  const END = 1 + C.boil / 2 + C.ramp;
 
   let G = null; // geometry: device px, relative to the hero, y down
-  let dirty = true;
-  let paper = "#fff"; // the sheet, for the wash
-  let dim = 0; // 0..1, how far the wash is in
+  let dirty = true, painted = false;
 
-  // Every letter's pen position, advance box, ink box and row from the laid-out text
+  // Every letter's pen position, baseline and box from the laid-out text (one Range per letter)
   function measure() {
     const hr = hero.getBoundingClientRect();
     if (!hr.width || !hr.height) return false;
     const D = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.round(hr.width * D), h = Math.round(hr.height * D);
-    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
-    const fs = parseFloat(getComputedStyle(title).fontSize);
-    const s = (fs / C.units) * D; // device px per font unit
-    const cap = metrics("E").y1; // a flat letter: the face's H overshoots it
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
+    }
+    const ts = getComputedStyle(title);
+    const fs = parseFloat(ts.fontSize) * D;
+    const face = `${ts.fontWeight} ${fs}px ${ts.fontFamily}`;
+    scratch.font = face;
+    const asc = scratch.measureText("H").fontBoundingBoxAscent || fs * 0.94;
+    const ink = rgbOf(ts.color);
+    const paper = rgbOf(getComputedStyle(hero).backgroundColor);
+    const opaque = paper.length >= 3 && !(paper.length > 3 && paper[3] < 1);
+    // Each line's baseline as laid out: a zero-size box sitting on it (the canvas's own font
+    // metrics round differently from the layout's, a pixel off)
+    const probe = document.createElement("span");
+    probe.setAttribute("aria-hidden", "true");
+    Object.assign(probe.style, { display: "inline-block", width: "0", height: "0",
+      verticalAlign: "baseline", padding: "0", border: "0", margin: "0" });
     const letters = [];
-    const rows = [];
-    title.querySelectorAll(".hd__tline").forEach((line, row) => {
-      const lr = line.getBoundingClientRect();
-      const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    title.querySelectorAll(".hd__tline").forEach((lineEl) => {
+      const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
       const range = document.createRange();
-      const own = [];
+      lineEl.appendChild(probe);
+      let base = (probe.getBoundingClientRect().top - hr.top) * D;
+      probe.remove();
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const color = rgbOf(getComputedStyle(node.parentElement).color);
+        const mute = color.length > 3 && color[3] < 0.5;
         const text = node.data;
         for (let i = 0; i < text.length; i++) {
           if (!text[i].trim()) continue;
@@ -6004,299 +5967,247 @@ function initHomeMeasure() {
           range.setEnd(node, i + 1);
           const r = range.getBoundingClientRect();
           if (!r.width) continue;
-          const ch = text[i].toUpperCase();
-          const m = metrics(ch);
+          if (!Number.isFinite(base)) base = (r.top - hr.top) * D + asc;
           const ox = (r.left - hr.left) * D;
-          const base = Math.round((r.top - hr.top) * D + m.asc * s);
-          const L = {
-            id: letters.length, row, adv: m.adv, x0u: m.x0, x1u: m.x1, s, base,
-            ax0: Math.round(ox), ax1: Math.round(ox + m.adv * s),
-            ix0: ox + m.x0 * s, ix1: ox + m.x1 * s,
-            capY: Math.round(base - cap * s),
-            ovT: m.y1 - cap >= C.overshoot ? Math.round(base - m.y1 * s) : null,
-            ovB: -m.y0 >= C.overshoot ? Math.round(base - m.y0 * s) : null,
-          };
-          letters.push(L);
-          own.push(L);
+          letters.push({ ch: text[i].toUpperCase(), lineEl, mute, ox, base,
+            box: [ox, base - 0.705 * fs, (r.right - hr.left) * D, base],
+            on: false, p: 0, offAt: 0, img: null });
         }
       }
-      if (!own.length) return;
-      own.sort((a, b) => a.ax0 - b.ax0);
-      const reach = C.reach * fs * D;
-      const cuts = own.map((L, i) => [
-        i === 0 ? L.ix0 - reach : (own[i - 1].ix1 + L.ix0) / 2,
-        i === own.length - 1 ? L.ix1 + reach : (L.ix1 + own[i + 1].ix0) / 2,
-        L.id,
-      ]);
-      rows.push({ row, line, top: (lr.top - hr.top) * D, bot: (lr.bottom - hr.top) * D,
-        base: own[0].base, capY: own[0].capY, inkStart: Math.min(...own.map((L) => L.ix0)),
-        inkEnd: Math.max(...own.map((L) => L.ix1)), cuts });
     });
-
-    // A row's guides run until they meet the next thing on the sheet (the side column, the
-    // portrait, the ticket): any child of the hero but the statement, its copy and full-sheet decor
-    const blocks = [...hero.children].filter((el) => el !== title && el !== layer &&
-      !el.classList.contains("hd__ghost")).map((el) => el.getBoundingClientRect())
-      .filter((r) => r.width && r.height && r.width < hr.width * 0.9)
-      .map((r) => ({ l: (r.left - hr.left) * D, t: (r.top - hr.top) * D, b: (r.bottom - hr.top) * D }));
-    const edge = Math.round(C.edge * D), clear = Math.round(C.clear * D);
-    rows.forEach((R) => {
-      const t = R.capY - 6 * D, b = R.base + 6 * D;
-      R.right = blocks.reduce((x, k) => (k.t < b && k.b > t && k.l > R.inkEnd ? Math.min(x, Math.round(k.l) - clear) : x),
-        w - edge);
-      R.left = edge;
-    });
-    G = { D, w, h, fs, cap, letters, rows };
-    const bg = getComputedStyle(hero).backgroundColor;
-    paper = /^rgba?\(/.test(bg) && !/,\s*0\)$/.test(bg) ? bg : "#fff";
+    G = { D, w, h, fs, face, letters, k: Math.max(1, Math.round(fs / C.dotsPerEm)),
+      paperPx: opaque ? pixel(paper[0], paper[1], paper[2], 255) : pixel(255, 255, 255, 255),
+      dotPx: pixel(ink[0] | 0, ink[1] | 0, ink[2] | 0, Math.round(C.muteInk * 255)) };
     dirty = false;
-    slots.forEach((sl) => { if (sl.id >= 0) placeSlot(sl); });
-    rowMarks.forEach((r) => { if (r.row >= 0) placeRow(r); });
-    redraw = true;
+    painted = true; // whatever was drawn belongs to the old geometry
     return true;
   }
 
-  // The letter under (x, y): each row is split at the middle of the gaps between its letters.
-  // Rows still printing in (TEXT PRINT) don't answer yet
-  function pick(x, y) {
-    for (const R of G.rows) {
-      if (y < R.top || y >= R.bot) continue;
-      if (TextPrint.has(R.line) || TextPrint.has(title)) return -1;
-      for (const [l, r, id] of R.cuts) if (x >= l && x < r) return id;
-      return -1;
+  // A letter's dots: its glyph at dot resolution, on the hero's dot grid
+  function build(L) {
+    const { k, fs } = G;
+    scratch.font = G.face;
+    const adv = scratch.measureText(L.ch).width;
+    const x0 = Math.floor((L.ox - 0.08 * fs) / k), x1 = Math.ceil((L.ox + adv + 0.08 * fs) / k);
+    const y0 = Math.floor((L.base - 0.8 * fs) / k), y1 = Math.ceil((L.base + 0.08 * fs) / k);
+    const cols = x1 - x0, rows = y1 - y0;
+    const c = document.createElement("canvas");
+    c.width = cols;
+    c.height = rows;
+    const cx = c.getContext("2d", { willReadFrequently: true });
+    cx.setTransform(1 / k, 0, 0, 1 / k, -x0, -y0);
+    cx.font = G.face;
+    cx.fillText(L.ch, L.ox, L.base);
+    const alpha = cx.getImageData(0, 0, cols, rows).data;
+    const inside = new Uint8Array(cols * rows);
+    for (let i = 0; i < inside.length; i++) inside[i] = alpha[i * 4 + 3] > 127 ? 1 : 0;
+    const img = cx.createImageData(cols, rows);
+    L.img = { x0, y0, cols, rows, c, cx, img, px: new Uint32Array(img.data.buffer), inside,
+      a: new Float32Array(cols * rows), sl: new Float32Array(cols * rows) };
+  }
+
+  // A new cloud over a letter (as the text print's): when each dot is reached is
+  // a + sl * progress (sl: the turbulence moving it while the cloud passes)
+  function cloud(I) {
+    const { k, D } = G;
+    const fc = C.fieldCell * D; // device px per texel
+    const fw = Math.ceil((I.cols * k) / fc) + 2, fh = Math.ceil((I.rows * k) / fc) + 2;
+    const n = fw * fh;
+    const { noise, fbm } = createNoise(Math.random() * 100);
+    const raw = new Float32Array(n), tg = new Float32Array(n), tb = new Float32Array(n);
+    const f = C.fieldCell / C.feature, t = C.fieldCell / C.turbulence;
+    for (let y = 0, i = 0; y < fh; y++) {
+      for (let x = 0; x < fw; x++, i++) {
+        raw[i] = fbm(x * f, y * f);
+        tg[i] = noise(x * t, y * t);
+        tb[i] = noise(x * t + 40, y * t + 40);
+      }
     }
-    return -1;
+    // Equalised: every area gets its own moment
+    const rank = new Float32Array(n);
+    Array.from(raw.keys()).sort((p, q) => raw[p] - raw[q])
+      .forEach((cell, r) => { rank[cell] = r / Math.max(1, n - 1); });
+    const lerp = (arr, j, wx, wy) => {
+      const top = arr[j] + (arr[j + 1] - arr[j]) * wx;
+      const bottom = arr[j + fw] + (arr[j + fw + 1] - arr[j + fw]) * wx;
+      return top + (bottom - top) * wy;
+    };
+    for (let y = 0, i = 0; y < I.rows; y++) {
+      const fy = ((y + 0.5) * k) / fc, yi = fy | 0, wy = fy - yi;
+      for (let x = 0; x < I.cols; x++, i++) {
+        const fx = ((x + 0.5) * k) / fc, xi = fx | 0, wx = fx - xi;
+        const j = yi * fw + xi;
+        const g = lerp(tg, j, wx, wy);
+        I.a[i] = lerp(rank, j, wx, wy) + (g - 0.5) * C.boil;
+        I.sl[i] = (lerp(tb, j, wx, wy) - g) * C.boil;
+      }
+    }
   }
 
-  const at = (el, x, y, shift = "") => { el.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)${shift}`; };
+  let ticking = false, last = 0, speed = 0, pIn = false;
+  let px = 0, py = 0, qx = 0, qy = 0, nextOff = 0;
 
-  function placeSlot(sl) {
-    const L = G.letters[sl.id], D = G.D;
-    if (!L) { sl.id = -1; return; }
-    sl.adv.innerHTML = `ADV <b>${pad4(L.adv)}</b>`;
-    sl.wl.textContent = `W ${(((L.x1u - L.x0u) * L.s) / D).toFixed(1)} PX`;
-    at(sl.adv, L.ax0 / D, L.capY / D - 20);
-    at(sl.wl, (L.ix0 + L.ix1) / 2 / D, L.base / D + 11, " translateX(-50%)");
-    sl.op = -1;
-  }
-
-  function placeRow(r) {
-    const R = G.rows.find((q) => q.row === r.row), D = G.D;
-    if (!R) { r.row = -1; return; }
-    const right = (R.right - 12 * D) / D;
-    r.cap.innerHTML = `CAP <b>${pad4(G.cap)}</b>`;
-    r.base.innerHTML = "BASE <b>0000</b>";
-    r.hl.innerHTML = `H <b>${((R.base - R.capY) / D).toFixed(1)}</b> PX`;
-    at(r.cap, right, R.capY / D - 13, " translateX(-100%)");
-    at(r.base, right, R.base / D + 4, " translateX(-100%)");
-    at(r.hl, right, (R.base + R.capY) / 2 / D - 5, " translateX(-100%)");
-    // The height label only where it clears the row's own last letter
-    r.hlFits = right - r.hl.offsetWidth > R.inkEnd / D + 8;
-    r.op = -1;
-  }
-
-  // Two narrow filled arrowheads pointing outwards at a and b along one axis (c: the other one)
-  function arrows(c, a, b, D, vertical) {
-    const ah = 4 * D, aw = 1.8 * D;
-    if (b - a < ah * 2) return;
-    const P = vertical ? (u, v) => ctx.lineTo(v, u) : (u, v) => ctx.lineTo(u, v);
-    const M = vertical ? (u, v) => ctx.moveTo(v, u) : (u, v) => ctx.moveTo(u, v);
-    ctx.beginPath();
-    M(a, c); P(a + ah, c - aw); P(a + ah, c + aw); ctx.closePath();
-    M(b, c); P(b - ah, c - aw); P(b - ah, c + aw); ctx.closePath();
-    ctx.fill();
+  // A letter's dots this frame: inside the glyph, where the cloud has passed, paper (or the
+  // grey words' dots) by the 8×8 Bayer against the tone at that spot
+  function paint(L) {
+    const I = L.img, { k, fs } = G;
+    const front = START + (END - START) * L.p, inv = 1 / C.ramp;
+    const cx = px / k - I.x0 - 0.5, cy = py / k - I.y0 - 0.5; // pointer, in this letter's dots
+    const ir = k / (C.radius * fs);
+    const [m0, m1] = C.mute;
+    const lo = L.mute ? m0 : C.near, span = L.mute ? m1 - m0 : C.far - C.near;
+    const on = L.mute ? G.dotPx : G.paperPx;
+    const { px: out, inside, a, sl, cols, rows } = I;
+    for (let y = 0, i = 0; y < rows; y++) {
+      const gy = y + I.y0, row = (gy & 7) << 3, dy = (y - cy) * ir;
+      for (let x = 0; x < cols; x++, i++) {
+        out[i] = 0;
+        if (!inside[i]) continue;
+        const gx = x + I.x0;
+        // The cloud's edge, thinned with a transposed Bayer (it never lines up with the dither)
+        if ((front - a[i] - sl[i] * L.p) * inv <= BAYER8[(((gx + 3) & 7) << 3) | ((gy + 5) & 7)]) continue;
+        const dx = (x - cx) * ir;
+        let t = Math.min(1, Math.sqrt(dx * dx + dy * dy));
+        t = t * t * (3 - 2 * t);
+        const level = lo + span * t, b = BAYER8[row | (gx & 7)];
+        if (L.mute ? b < level : b >= level) out[i] = on;
+      }
+    }
+    I.cx.putImageData(I.img, 0, 0);
+    ctx.drawImage(I.c, I.x0 * k, I.y0 * k, I.cols * k, I.rows * k);
   }
 
   function draw() {
-    const { D } = G;
     ctx.clearRect(0, 0, G.w, G.h);
-    const lw = 1; // device px hairline
-    const lw2 = Math.max(1, Math.round(D)); // 1 CSS px
-
-    // Every letter but the measured one steps back a little: a thin wash of the paper over the
-    // rows, with a hole where the measured letter is
-    if (dim > 0) {
-      ctx.fillStyle = paper;
-      ctx.globalAlpha = C.dim * dim;
-      const L = cur >= 0 ? G.letters[cur] : null;
-      for (const R of G.rows) {
-        const x0 = Math.round(R.inkStart) - 2 * D, x1 = Math.round(R.inkEnd) + 2 * D;
-        const y0 = R.capY - Math.round(4 * D), y1 = R.base + Math.round(4 * D);
-        if (L && L.row === R.row) {
-          const a = Math.round(L.ix0) - D, b = Math.round(L.ix1) + D;
-          ctx.fillRect(x0, y0, a - x0, y1 - y0);
-          ctx.fillRect(b, y0, x1 - b, y1 - y0);
-        } else ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
-      }
-      ctx.globalAlpha = 1;
-    }
-
-    // Row guides: cap height and baseline, drawn out from the measured letter
-    for (const r of rowMarks) {
-      if (r.row < 0 || r.p <= 0) continue;
-      const R = G.rows.find((q) => q.row === r.row);
-      if (!R) continue;
-      const e = r.p;
-      const a = Math.round(r.ox - (r.ox - R.left) * e), b = Math.round(r.ox + (R.right - r.ox) * e);
-      ctx.fillStyle = C.guide;
-      ctx.fillRect(a, R.capY, b - a, lw);
-      ctx.fillRect(a, R.base, b - a, lw);
-      // Its height, at the end of the guides
-      const x = R.right - Math.round(6 * D), mid = (R.capY + R.base) / 2;
-      const t = Math.round(mid - (mid - R.capY - lw) * e), bt = Math.round(mid + (R.base - mid) * e);
-      ctx.fillStyle = C.grey;
-      ctx.fillRect(x, t, lw, bt - t);
-      arrows(x + lw / 2, t, bt, D, true);
-    }
-
-    for (const sl of slots) {
-      if (sl.id < 0 || sl.p <= 0) continue;
-      const L = G.letters[sl.id], e = sl.p;
-      const mid = (L.capY + L.base) / 2;
-      // Advance box: two verticals from the line's middle out to their ticks
-      const yT = Math.round(mid + (L.capY - 7 * D - mid) * e), yB = Math.round(mid + (L.base + 7 * D - mid) * e);
-      ctx.fillStyle = C.grey;
-      ctx.fillRect(L.ax0, yT, lw2, yB - yT);
-      ctx.fillRect(L.ax1 - lw2, yT, lw2, yB - yT);
-      const tk = Math.round(2 * D * e);
-      if (tk > 0) {
-        ctx.fillRect(L.ax0 - tk, yT, tk * 2 + lw2, lw2);
-        ctx.fillRect(L.ax0 - tk, yB - lw2, tk * 2 + lw2, lw2);
-        ctx.fillRect(L.ax1 - lw2 - tk, yT, tk * 2 + lw2, lw2);
-        ctx.fillRect(L.ax1 - lw2 - tk, yB - lw2, tk * 2 + lw2, lw2);
-      }
-      // Overshoot: short dashed guides where round letters pass the cap or the baseline
-      const dash = (y) => {
-        const x0 = L.ax0 - Math.round(5 * D), x1 = L.ax1 + Math.round(5 * D);
-        const half = (x1 - x0) / 2, c = (x0 + x1) / 2;
-        const a = Math.round(c - half * e), b = Math.round(c + half * e);
-        for (let x = a; x < b; x += 4) ctx.fillRect(x, y, Math.min(2, b - x), lw);
-      };
-      if (L.ovT !== null) dash(L.ovT);
-      if (L.ovB !== null) dash(L.ovB - lw);
-      // Ink width: red dimension line with arrowheads and extension lines
-      ctx.fillStyle = C.red;
-      const yd = L.base + Math.round(5 * D);
-      const ix0 = Math.round(L.ix0), ix1 = Math.round(L.ix1);
-      const c = (ix0 + ix1) / 2, hw = (ix1 - ix0) / 2;
-      const a = Math.round(c - hw * e), b = Math.round(c + hw * e);
-      ctx.fillRect(a, yd, b - a, lw2);
-      const ext = Math.round(4 * D * e);
-      ctx.fillRect(ix0, yd - ext + lw2, lw2, ext * 2 - lw2);
-      ctx.fillRect(ix1 - lw2, yd - ext + lw2, lw2, ext * 2 - lw2);
-      arrows(yd + lw2 / 2, a, b, D, false);
-    }
+    ctx.imageSmoothingEnabled = false;
+    for (const L of G.letters) if (L.p > 0) paint(L);
+    painted = true;
   }
 
-  // Pointer → the letter to measure; the marks ease towards it on the ticker, only while moving
-  let hit = -1, cur = -1, curRow = -1, ticking = false, redraw = false;
-  const reduce = rmMQ.matches;
-
-  function target(next) {
-    if (next === cur) return;
-    cur = next;
-    for (const sl of slots) sl.target = sl.id === next && next >= 0 ? 1 : 0;
-    if (next >= 0 && !slots.some((sl) => sl.id === next)) {
-      const sl = slots.find((q) => q.id < 0) || slots.reduce((a, b) => (b.p < a.p ? b : a));
-      sl.id = next; sl.p = 0; sl.target = 1;
-      placeSlot(sl);
-    }
-    const row = next >= 0 ? G.letters[next].row : -1;
-    if (row !== curRow) {
-      curRow = row;
-      for (const r of rowMarks) r.target = r.row === row && row >= 0 ? 1 : 0;
-      if (row >= 0 && !rowMarks.some((r) => r.row === row)) {
-        const r = rowMarks.find((q) => q.row < 0) || rowMarks.reduce((a, b) => (b.p < a.p ? b : a));
-        r.row = row; r.p = 0; r.target = 1;
-        placeRow(r);
-      }
-    }
-    if (next >= 0) {
-      const L = G.letters[next];
-      for (const r of rowMarks) if (r.row === row) r.ox = (L.ix0 + L.ix1) / 2;
-    }
-    start();
+  function stop() {
+    ticking = false;
+    gsap.ticker.remove(tick);
   }
 
-  let last = 0;
   function tick() {
-    const now = performance.now();
-    const dt = Math.min(0.05, (now - last) / 1000 || 1 / 60);
+    const now = performance.now() / 1000;
+    const dt = Math.min(0.05, Math.max(0.001, now - last));
     last = now;
-    let moving = false;
-    const step = (o, tauIn, tauOut) => {
-      const p0 = o.p;
-      if (reduce) o.p = o.target;
-      else o.p += (o.target - o.p) * (1 - Math.exp(-dt / (o.target > o.p ? tauIn : tauOut)));
-      // Retracting marks below ~12% are only specks: drop them so fast moves leave nothing behind
-      if (Math.abs(o.target - o.p) < 0.003 || (o.target === 0 && o.p < 0.12)) o.p = o.target;
-      if (o.p !== p0) redraw = true;
-      if (o.p !== o.target) moving = true;
-    };
-    for (const sl of slots) {
-      if (sl.id < 0) continue;
-      step(sl, C.tauIn, C.tauOut);
-      if (sl.p === 0 && sl.target === 0) sl.id = -1;
-      const o = sl.id < 0 ? 0 : sl.p > (sl.target ? 0.3 : 0.55) ? 1 : 0;
-      if (o !== sl.op) { sl.op = o; sl.adv.style.opacity = o; sl.wl.style.opacity = o; }
-    }
-    for (const r of rowMarks) {
-      if (r.row < 0) continue;
-      step(r, C.tauIn * 1.3, C.tauOut);
-      if (r.p === 0 && r.target === 0) r.row = -1;
-      const o = r.row < 0 ? 0 : r.p > (r.target ? 0.6 : 0.7) ? 1 : 0;
-      if (o !== r.op) {
-        r.op = o;
-        r.cap.style.opacity = o;
-        r.base.style.opacity = o;
-        r.hl.style.opacity = o && r.hlFits ? 1 : 0;
+    // The pointer's speed in em/s, from its path this frame: quick to rise, slower to fall
+    const len = Math.hypot(px - qx, py - qy);
+    const v = len / G.fs / dt;
+    speed += (v - speed) * (1 - Math.exp(-dt / (v > speed ? 0.03 : 0.15)));
+    const sp = Math.min(1, speed / C.fast);
+    const reach = (C.reach + (C.reachFast - C.reach) * sp) * G.fs;
+    const far = reach + C.release * G.fs;
+    const n = Math.min(16, Math.max(1, Math.ceil(len / (0.2 * G.fs))));
+    const printing = TextPrint.has(title);
+    let anim = false, any = false, pending = false;
+    for (const L of G.letters) {
+      // Distance from the pointer's path this frame to the letter (lines weigh a bit more)
+      let d = Infinity;
+      if (pIn && !printing && !TextPrint.has(L.lineEl)) {
+        for (let i = 0; i <= n; i++) {
+          const x = qx + ((px - qx) * i) / n, y = qy + ((py - qy) * i) / n;
+          const dx = Math.max(L.box[0] - x, 0, x - L.box[2]);
+          const dy = Math.max(L.box[1] - y, 0, y - L.box[3]) * 1.5;
+          d = Math.min(d, Math.hypot(dx, dy));
+        }
       }
+      if (d <= reach) {
+        L.offAt = 0;
+        if (!L.on) {
+          L.on = true;
+          if (!L.img) build(L);
+          if (L.p === 0) cloud(L.img); // a new cloud for every pass (none while it runs back)
+        }
+      } else if (L.on && d > far && !L.offAt) {
+        nextOff = Math.max(now, nextOff) + C.backStep;
+        L.offAt = Math.min(nextOff, now + C.backMax);
+      }
+      if (L.on && L.offAt && now >= L.offAt) {
+        L.on = false;
+        L.offAt = 0;
+      }
+      const goal = L.on ? 1 : 0;
+      if (L.p !== goal) {
+        const step = reduce ? 1 : dt / (L.on ? C.inTime : C.outTime);
+        L.p = L.on ? Math.min(1, L.p + step) : Math.max(0, L.p - step);
+        anim = true;
+      }
+      if (L.p > 0) any = true;
+      if (L.offAt) pending = true;
     }
-    const dimTo = cur >= 0 ? 1 : 0, dim0 = dim;
-    if (reduce) dim = dimTo;
-    else dim += (dimTo - dim) * (1 - Math.exp(-dt / (dimTo ? 0.08 : 0.12)));
-    if (Math.abs(dim - dimTo) < 0.004) dim = dimTo;
-    if (dim !== dim0) redraw = true;
-    if (dim !== dimTo) moving = true;
-    if (redraw) { redraw = false; draw(); }
-    if (!moving) { ticking = false; gsap.ticker.remove(tick); }
+    const moved = len > 0.5;
+    if (any && (anim || moved)) draw();
+    else if (!any && painted) {
+      ctx.clearRect(0, 0, G.w, G.h);
+      painted = false;
+    }
+    qx = px;
+    qy = py;
+    // Nothing left to change: wait for the pointer (lit letters wait for the speed to settle:
+    // the reach it widened shrinks only while this runs)
+    if (!anim && !moved && !pending && !(any && speed > 0.05)) stop();
   }
+
   function start() {
-    if (ticking) return;
+    if (ticking || !G) return;
     ticking = true;
-    last = performance.now();
+    last = performance.now() / 1000;
+    speed = 0;
     gsap.ticker.add(tick);
   }
 
-  const onMove = (e) => {
-    if (dirty && !measure()) return;
+  const toLocal = (e) => {
     const hr = hero.getBoundingClientRect();
-    hit = pick((e.clientX - hr.left) * G.D, (e.clientY - hr.top) * G.D);
-    target(hit);
+    px = (e.clientX - hr.left) * G.D;
+    py = (e.clientY - hr.top) * G.D;
   };
-  // Measured when the pointer comes in (the intro and the print are over by then), and again
-  // whenever the sheet changes size
-  hero.addEventListener("pointerenter", (e) => { measure(); onMove(e); }, { signal });
-  hero.addEventListener("pointermove", onMove, { signal });
-  hero.addEventListener("pointerleave", () => { if (G) target(-1); }, { signal });
-  const ro = new ResizeObserver(() => {
+  // The window moved to a screen with another pixel ratio (no resize to see): measure again
+  const staleRatio = () => G && G.D !== Math.min(2, window.devicePixelRatio || 1);
+  const onEnter = (e) => {
+    if (staleRatio()) reset();
+    if (dirty && !measure()) return;
+    toLocal(e);
+    qx = px; // no streak from where the pointer left last time
+    qy = py;
+    pIn = true;
+    start();
+  };
+  hero.addEventListener("pointerenter", onEnter, { signal });
+  hero.addEventListener("pointermove", (e) => {
+    if (dirty || !pIn || staleRatio()) return onEnter(e);
+    toLocal(e);
+    start();
+  }, { signal });
+  hero.addEventListener("pointerleave", () => {
+    pIn = false;
+    start();
+  }, { signal });
+
+  // A new size: every letter back to ink, measured again at the next move
+  const reset = () => {
     dirty = true;
-    if (G && cur >= 0) { measure(); target(-1); }
-  });
+    G?.letters.forEach((L) => {
+      if (L.img) L.img.c.width = L.img.c.height = 0;
+    });
+    G = null;
+    stop();
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    painted = false;
+    pIn = false;
+  };
+  const ro = new ResizeObserver(reset);
   ro.observe(hero);
-  document.fonts?.ready.then(() => {
-    if (signal.aborted) return;
-    unitsOf.clear();
-    dirty = true;
-  });
+  document.fonts?.ready.then(() => !signal.aborted && reset());
 
   onPageLeave(() => {
     controller.abort();
     ro.disconnect();
-    gsap.ticker.remove(tick);
-    ticking = false;
-    cv.width = cv.height = ink.width = ink.height = 0;
-    layer.remove();
+    reset();
+    cv.width = cv.height = 0;
+    cv.remove();
   });
 }
 
